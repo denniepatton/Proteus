@@ -1,0 +1,14 @@
+# CRPC-Pluvicto.yaml
+# Castration-Resistant Prostate Cancer - Pluvicto dataset configuration
+
+name: CRPC-Pluvicto
+
+# Profile directories, relative to input_dir
+tss_dir: "CRPC-Pluvicto_data/Triton_TSS/results/"
+gb_dir: "CRPC-Pluvicto_data/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: null
+  tumor_exp: null
+  background_exp: null

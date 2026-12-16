@@ -1,0 +1,14 @@
+# Copy to configs/paths.yaml (gitignored) and edit for your machine.
+# Every key is optional; omitted keys fall back to the repository defaults
+# shown here. Relative paths are resolved against the repository root, and the
+# environment variables PROTEUS_ZARR_DIR, PROTEUS_INPUT_DIR, PROTEUS_LABELS_DIR
+# and PROTEUS_REFERENCE take precedence over this file.
+
+# Compiled per-sample Zarr stores (large; fast scratch recommended).
+zarr_dir: data/zarr
+# Base directory that dataset YAML tss_dir / gb_dir entries are relative to.
+input_dir: data/inputs
+# Label TSVs referenced by dataset YAMLs.
+labels_dir: labels
+# Gene reference table (transcript structure scalars).
+reference_path: reference/MANE.GRCh38.v1.3.UniversalReference.tsv

@@ -1,0 +1,74 @@
+# BioDVN TDS v14 sweep: the final search for the settled model. Against v13 the model has no
+# tumor-fraction head (it made single-gene latents encode the type of sample and predicted
+# nothing), a latent of 64 (the v2.1 size; it removed a third of the cohort signal a linear probe
+# reads from the tumor latent at no cost in accuracy) and the healthy donors as a training source.
+# The stage 1 and 2a one-shot screens found no gain beyond seed noise from stem pooling, per-track
+# stem normalisation, mixture or unmixing reconstruction, scalar bins, a promoter-only head or a
+# stronger KL, and those options are gone. Four optimisation settings are open; the screens showed
+# weight decay and the background weight pulling opposite ways in TDS and production. Dropout stays
+# at 0.1 here: 0.25 costs 6% GVW-CRPS in within-cohort folds, and whether it transfers better to an
+# unseen lineage is settled by the cross-lineage check (archive/tds-cross-lineage_dropout-*.yaml), not by
+# this split. Trials are scored on the equal-source mean GVW-CRPS of pooled out-of-fold
+# predictions; GVW-r breaks ties within 0.004, and each trial reports the cohort accuracy of a
+# linear probe on its tumor latents. Run without intermediate pruning.
+
+name: proteus_tune-tds-v14_sweep
+output_dir: results_training/proteus_tds_v14_sweep
+
+tuning:
+  n_trials: 14
+  n_startup_trials: 6
+  objectives: [gvw_crps]
+
+data:
+  splits: data/TDS_sample-splits.tsv
+  background_expression: labels/HD-L_Log2CPMplus1.tsv  # healthy-donor RNA-seq behind every PHT background
+  seed: 23
+  steps_per_epoch: 4000
+  source_groups:
+    CRPC-RA: {cohorts: [CRPC-RA], target: true}
+    SCLC: {cohorts: [SCLC], target: true}
+    Prostate-Synthetic: {cohorts: [PC-PDX], target: false}
+    SCLC-Synthetic: {cohorts: [SCLC-PDX], target: false}
+    Healthy-Donor: {cohorts: [HD-L], target: false}
+
+model:
+  channel_mode: all
+  head: mixture
+  signal_filters: 8
+  signal_ksize: 3
+  sequence_ksize: 9
+  interaction_ksize: 5
+  initial_reduction_channels: 64
+  n_reductions: 4
+  funnel_reduction_factor: 4
+  reduction_dilation: 3
+  encoder_start: 256
+  latent_size: 64
+  mdn_hidden: 64
+  mdn_final: 16
+  dropout_rate: 0.1
+
+loss:
+  beta_background:
+    suggest: {type: categorical, choices: [1.0, 2.0]}
+  beta_kl: 0.025
+
+training:
+  max_lr:
+    suggest: {type: float, low: 2.5e-4, high: 1.0e-3, log: true}
+  min_lr_ratio: 0.01
+  warmup_start_lr: 1.0e-5
+  warmup_frac: 0.056  # x 0.90 x 60 epochs = 3 warmup epochs
+  schedule_frac: 0.90  # cosine reaches its floor at epoch 54
+  weight_decay:
+    suggest: {type: categorical, choices: [0.0, 0.01, 0.05]}
+  max_grad_norm: 10.0
+  epochs: 60
+  use_amp: true
+  ema_decay: 0.99995
+  grad_accum_steps: 1
+  genes_per_batch: 64
+  uniform_gene_fraction:
+    suggest: {type: categorical, choices: [0.5, 0.75]}
+  source_temperature: 0.5

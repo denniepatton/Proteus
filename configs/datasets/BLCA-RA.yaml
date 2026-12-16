@@ -1,0 +1,14 @@
+# BLCA-RA.yaml
+# Bladder Cancer - Rapid Autopsy (BLCA-RA)
+
+name: BLCA-RA
+
+# Profile directories, relative to input_dir
+tss_dir: "BLCA-RA_data/Triton_TSS/results/"
+gb_dir: "BLCA-RA_data/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: "BLCA-RA_TFX_Subtype.tsv"
+  tumor_exp: "BLCA-RA_Log2CPMplus1.tsv"
+  background_exp: null

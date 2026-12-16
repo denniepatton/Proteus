@@ -1,0 +1,14 @@
+# PHT.yaml
+# "PDX - HD - Training" dataset of PDX+HD mixtures for use in model training
+
+name: PHT
+
+# Profile directories, relative to input_dir
+tss_dir: "Admix_data/PHT/Triton_TSS/results/"
+gb_dir: "Admix_data/PHT/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: "PHT_TFX_Subtype.tsv"
+  tumor_exp: "PHT-tumor_Log2CPMplus1.tsv"
+  background_exp: "PHT-background_Log2CPMplus1.tsv"

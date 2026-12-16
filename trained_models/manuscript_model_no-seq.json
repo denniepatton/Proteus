@@ -1,0 +1,17 @@
+{
+  "channel_mode": "no_seq",
+  "head": "mixture",
+  "signal_filters": 8,
+  "signal_ksize": 3,
+  "sequence_ksize": 9,
+  "interaction_ksize": 5,
+  "initial_reduction_channels": 64,
+  "n_reductions": 4,
+  "funnel_reduction_factor": 4,
+  "reduction_dilation": 3,
+  "encoder_start": 256,
+  "latent_size": 64,
+  "mdn_hidden": 64,
+  "mdn_final": 16,
+  "dropout_rate": 0.25
+}

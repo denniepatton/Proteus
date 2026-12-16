@@ -1,0 +1,65 @@
+# BioDVN production model: every labelled cohort (patient tumors, PDX and
+# synthetic admixtures, healthy donors).
+# Optimisation settings are those of trial 6 of the production v12 sweep
+# (configs/experiments/Production_tuning/production-v12_sweep.yaml), chosen from
+# pooled leave-one-cohort-out predictions: among the trials within noise (0.004)
+# of the lowest equal-cohort GVW-CRPS, the highest balanced GVW-r (here also the
+# lowest GVW-CRPS). The architecture is that of configs/experiments/tds.yaml.
+# `proteus train-full` writes all-sample release weights to <output_dir>/full_train/;
+# `proteus train` runs the leave-one-cohort-out folds of the split TSV, saving
+# for each cohort the weights of a model that never saw it.
+
+name: proteus_production-model
+output_dir: results_training/proteus_production-model
+
+data:
+  splits: data/Production_sample-splits.tsv
+  background_expression: labels/HD-L_Log2CPMplus1.tsv  # healthy-donor RNA-seq behind every PHT background
+  seed: 23
+  steps_per_epoch: 4000
+  source_groups:
+    CRPC-RA: {cohorts: [CRPC-RA], target: true}
+    CRPC-WCDT: {cohorts: [CRPC-WCDT], target: true}
+    SCLC: {cohorts: [SCLC], target: true}
+    BLCA-RA: {cohorts: [BLCA-RA], target: true}
+    CUP: {cohorts: [CUP], target: true}
+    Prostate-Synthetic: {cohorts: [PC-PDX], target: false}
+    SCLC-Synthetic: {cohorts: [SCLC-PDX], target: false}
+    Healthy-Donor: {cohorts: [HD-L], target: false}
+
+model:
+  channel_mode: all
+  head: mixture
+  signal_filters: 8
+  signal_ksize: 3
+  sequence_ksize: 9
+  interaction_ksize: 5
+  initial_reduction_channels: 64
+  n_reductions: 4
+  funnel_reduction_factor: 4
+  reduction_dilation: 3
+  encoder_start: 256
+  latent_size: 64
+  mdn_hidden: 64
+  mdn_final: 16
+  dropout_rate: 0.25
+
+loss:
+  beta_background: 2.0
+  beta_kl: 0.025
+
+training:
+  max_lr: 0.0003710594706590338
+  min_lr_ratio: 0.01
+  warmup_start_lr: 1.0e-5
+  warmup_frac: 0.056  # x 0.90 x 60 epochs = 3 warmup epochs
+  schedule_frac: 0.90  # cosine reaches its floor at epoch 54
+  weight_decay: 0.01
+  max_grad_norm: 10.0
+  epochs: 60
+  use_amp: true
+  ema_decay: 0.99995
+  grad_accum_steps: 1
+  genes_per_batch: 64
+  uniform_gene_fraction: 0.5
+  source_temperature: 0.5

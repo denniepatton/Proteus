@@ -1,0 +1,14 @@
+# CRPC-RA.yaml
+# Castration-Resistant Prostate Cancer - Rapid Autopsy patient dataset
+
+name: CRPC-RA
+
+# Profile directories, relative to input_dir
+tss_dir: "CRPC-RA_data/Triton_TSS/results/"
+gb_dir: "CRPC-RA_data/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: "CRPC-RA_TFX_Subtype.tsv"
+  tumor_exp: "CRPC-RA_Log2CPMplus1.tsv"
+  background_exp: null

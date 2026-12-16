@@ -1,6 +1,5 @@
 """
 interpretation.py
-v3.0.0
 Author: Alexander Netzley, anetzley@fredhutch.org
 Updates: Robert Patton, rpatton@fredhutch.org
 Ha Lab, Fred Hutchinson Cancer Research Center
@@ -13,7 +12,6 @@ UMAP, and related downstream summaries.
 
 import argparse
 import csv
-import glob
 import os
 import sys
 from pathlib import Path
@@ -33,17 +31,17 @@ from interpretation.interpretation_utils import (
     attribution_analysis,
     get_data,
     kernel_visualization,
-    load_model,
 )
-from config.runtime_paths import resolve_zarr_base
-from proteus_utils.compile_sample_data import get_zarr_output_dir
+from proteus.data.store import dataset_zarr_dir, zarr_path_for_sample
+from proteus.inference import load_model
+from proteus.paths import TRAINED_MODELS_DIR, model_weights_path, resolve_location
 
 
 _INTERPRETATION_PRESETS = {
     # Note: this preset interprets the finalized full-train TDS model on a
     # capped slice of the full TDS sample pool, not on CV-held-out folds.
     'tds-full': {
-        'model_dir': str(_PROJECT_ROOT / 'trained_models' / 'proteus_tds-model' / 'full_train'),
+        'model': 'manuscript_model',
         'use_set': 'TDS',
         'cohorts': ['CRPC-RA', 'SCLC', 'PC-PDX', 'SCLC-PDX'],
         'max_paths_per_cohort': 12,
@@ -70,12 +68,10 @@ def _apply_preset_defaults(args: argparse.Namespace) -> argparse.Namespace:
         return args
 
     preset = _INTERPRETATION_PRESETS[args.preset]
-    if args.model_dir is None:
-        args.model_dir = preset['model_dir']
+    if args.model is None:
+        args.model = preset['model']
     if args.use_set is None and args.zarr_paths is None:
         args.use_set = preset['use_set']
-    if args.output_dir is None and args.model_dir is not None:
-        args.output_dir = str(Path(args.model_dir) / 'interpretation')
     for key in ('max_genes', 'background_size', 'test_size', 'n_steps', 'batch_size'):
         if getattr(args, key, None) == _CLI_DEFAULTS[key]:
             setattr(args, key, preset[key])
@@ -98,7 +94,7 @@ def _deterministic_cap_paths(paths: List[str], max_paths: Optional[int]) -> List
 
 def _resolve_zarr_paths_from_tsv(
     splits_tsv: str,
-    zarr_base: str,
+    zarr_base: Path,
     label: str,
     *,
     allowed_cohorts: Optional[List[str]] = None,
@@ -114,13 +110,7 @@ def _resolve_zarr_paths_from_tsv(
             cohort = row['Cohort'].strip()
             if allowed is not None and cohort not in allowed:
                 continue
-            sample = row['Sample'].strip()
-            sample_name = sample
-            if sample.startswith(f'{cohort}_'):
-                sample_name = sample[len(cohort) + 1:]
-            zarr_path = os.path.join(
-                zarr_base, cohort, 'zarr_files', f'{sample_name}.zarr',
-            )
+            zarr_path = str(zarr_path_for_sample(row['Sample'].strip(), cohort, zarr_base))
             if zarr_path not in seen and os.path.isdir(zarr_path):
                 cohort_to_paths.setdefault(cohort, []).append(zarr_path)
                 seen.add(zarr_path)
@@ -133,39 +123,37 @@ def _resolve_zarr_paths_from_tsv(
     if not paths:
         raise FileNotFoundError(
             f'No zarr stores found for {label} in {zarr_base}.  '
-            f'Run --process_data first or check PROTEUS_ZARR_BASE.'
+            f'Run `python -m proteus compile` first or check PROTEUS_ZARR_DIR.'
         )
     return paths
 
 
-def _resolve_zarr_paths(use_set: str, zarr_base: str) -> List[str]:
+def _resolve_zarr_paths(use_set: str, zarr_base: Path) -> List[str]:
     """Resolve a dataset name to a list of existing .zarr store paths.
 
     Supports two modes:
-    - **Composite dataset** (e.g. BTS, PAN-FT): if a matching
+    - **Composite dataset** (e.g. TDS, Production): if a matching
       ``data/{use_set}_sample-splits.tsv`` exists, reads it to gather
       zarr paths from all cohorts listed in the TSV.
     - **Single cohort** (e.g. PC-PDX, CRPC-RA): globs ``*.zarr`` from
       the cohort's zarr directory.
     """
-    # Check for a sample-splits TSV (covers BTS, PAN-FT, and any future
-    # composite datasets).
     splits_tsv = _PROJECT_ROOT / 'data' / f'{use_set}_sample-splits.tsv'
     if splits_tsv.exists():
         return _resolve_zarr_paths_from_tsv(str(splits_tsv), zarr_base, use_set)
 
     # Single-cohort: glob the dataset's zarr directory
-    zarr_dir = get_zarr_output_dir(use_set, zarr_base)
-    paths = sorted(glob.glob(os.path.join(zarr_dir, '*.zarr')))
+    zarr_dir = dataset_zarr_dir(zarr_base, use_set)
+    paths = sorted(str(path) for path in zarr_dir.glob('*.zarr'))
     if not paths:
         raise FileNotFoundError(
             f'No zarr stores found in {zarr_dir}.  '
-            f'Run --process_data --use_set {use_set} first.'
+            f'Run `python -m proteus compile {use_set}` first.'
         )
     return paths
 
 
-def _resolve_preset_zarr_paths(args: argparse.Namespace, zarr_base: str) -> Optional[List[str]]:
+def _resolve_preset_zarr_paths(args: argparse.Namespace, zarr_base: Path) -> Optional[List[str]]:
     """Resolve preset-specific zarr paths when the preset defines its own cohort slice."""
     if args.preset is None:
         return None
@@ -263,15 +251,16 @@ def main() -> None:
         help='Named interpretation preset that fills model/data defaults (e.g. tds-full)',
     )
     parser.add_argument(
-        '--model_dir', type=str, default=None,
-        help='Directory containing final_model.pt and model_config.json',
+        '--model', type=str, default=None,
+        help='Released model name in trained_models/ (e.g. manuscript_model), or a path '
+             'to a weights .pt file with its architecture .json beside it',
     )
     # Data source: either --use_set or --zarr_paths unless filled by --preset
     data_group = parser.add_mutually_exclusive_group(required=False)
     data_group.add_argument(
         '--use_set', type=str, default=None,
         help=('Dataset name to auto-resolve zarr paths '
-              '(e.g. BTS, PC-PDX, PHT, SCLC-PDX)'),
+              '(e.g. TDS, PC-PDX, PHS, SCLC-PDX)'),
     )
     data_group.add_argument(
         '--zarr_paths', type=str, nargs='+', default=None,
@@ -279,16 +268,12 @@ def main() -> None:
     )
     parser.add_argument(
         '--zarr_base', type=str, default=None,
-        help=('Base directory for zarr stores (default: PROTEUS_ZARR_BASE '
-              'or paths.yaml). Only used with --use_set.'),
+        help=('Base directory for zarr stores (default: PROTEUS_ZARR_DIR '
+              'or configs/paths.yaml). Only used with --use_set.'),
     )
     parser.add_argument(
-        '--kernel_viz', action='store_true', default=True,
-        help='Run kernel/motif visualization (default: True)',
-    )
-    parser.add_argument(
-        '--no_kernel_viz', dest='kernel_viz', action='store_false',
-        help='Skip kernel/motif visualization',
+        '--kernel_viz', action='store_true',
+        help='Also run kernel/motif visualization (exploratory; not a manuscript panel)',
     )
     parser.add_argument(
         '--attribution', action='store_true', default=True,
@@ -326,37 +311,37 @@ def main() -> None:
     )
     parser.add_argument(
         '--output_dir', type=str, default=None,
-        help='Output directory for figures (default: <model_dir>/interpretation/)',
+        help='Output directory for figures (default: trained_models/interpretation/<model>/)',
     )
-    # ── New analysis toggles ──
+    # The default run produces the manuscript panels (Fig. 3b-f, SF5-7):
+    # attribution summaries and the latent-space UMAP. The explorations
+    # below are not in the paper and run only when requested.
     parser.add_argument(
-        '--no_interaction', dest='run_interaction', action='store_false',
-        help='Skip signal–sequence interaction analysis',
+        '--interaction', dest='run_interaction', action='store_true',
+        help='Also run signal–sequence interaction analysis (exploratory)',
     )
     parser.add_argument(
-        '--no_reduction', dest='run_reduction', action='store_false',
-        help='Skip ReductionBlock activation analysis',
+        '--reduction', dest='run_reduction', action='store_true',
+        help='Also run ReductionBlock activation analysis (exploratory)',
     )
     parser.add_argument(
         '--no_umap', dest='run_umap', action='store_false',
         help='Skip latent-space UMAP visualization',
     )
-    parser.set_defaults(
-        run_interaction=True, run_reduction=True,
-        run_umap=True,
-    )
+    parser.set_defaults(run_interaction=False, run_reduction=False, run_umap=True)
     args = parser.parse_args()
     args = _apply_preset_defaults(args)
 
-    if args.model_dir is None:
-        parser.error('Provide --model_dir or use --preset')
+    if args.model is None:
+        parser.error('Provide --model or use --preset')
     if args.use_set is None and args.zarr_paths is None:
         parser.error('Provide --use_set/--zarr_paths or use --preset')
 
     # ------------------------------------------------------------------
     # Hardware report
     # ------------------------------------------------------------------
-    n_cpus = os.cpu_count() or 1
+    # CPUs granted to this job, which can be fewer than the node has.
+    n_cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
     torch.set_num_threads(n_cpus)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'Hardware: device={device}, CPUs={n_cpus}, '
@@ -373,19 +358,15 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Load model
     # ------------------------------------------------------------------
-    model_dir = Path(args.model_dir)
-    model_path = model_dir / 'final_model.pt'
-    if not model_path.exists():
-        raise FileNotFoundError(f'No checkpoint found at {model_path}')
-
-    model = load_model(str(model_path), device=device)
-    print(f'Model loaded from {model_path}')
+    weights = model_weights_path(args.model)
+    model = load_model(weights, device)
+    print(f'Model loaded from {weights}')
 
     # ------------------------------------------------------------------
     # Resolve zarr paths
     # ------------------------------------------------------------------
     if args.use_set is not None:
-        zarr_base = resolve_zarr_base(args.zarr_base)
+        zarr_base = resolve_location('zarr_dir', args.zarr_base)
         zarr_paths = _resolve_preset_zarr_paths(args, zarr_base)
         if zarr_paths is None:
             zarr_paths = _resolve_zarr_paths(args.use_set, zarr_base)
@@ -398,7 +379,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Load data
     # ------------------------------------------------------------------
-    output_dir = args.output_dir or str(model_dir / 'interpretation')
+    output_dir = args.output_dir or str(TRAINED_MODELS_DIR / 'interpretation' / weights.stem)
     os.makedirs(output_dir, exist_ok=True)
 
     data = get_data(

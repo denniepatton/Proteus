@@ -1,6 +1,5 @@
 """
 interpretation_utils.py
-v3.0.0
 Author: Alexander Netzley, anetzley@fredhutch.org
 Updates: Robert Patton, rpatton@fredhutch.org
 Ha Lab, Fred Hutchinson Cancer Research Center
@@ -35,7 +34,6 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import zarr
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
 from scipy.ndimage import gaussian_filter1d
@@ -107,14 +105,9 @@ import sys as _sys
 if str(_PROJECT_ROOT) not in _sys.path:
     _sys.path.insert(0, str(_PROJECT_ROOT))
 
-from models.models import (  # noqa: E402
-    BioDVN,
-    BioDVNConfig,
-    channel_mode_for_model,
-    get_model_instance,
-)
-from models.model_utils import mixture_mean, mixture_quantile  # noqa: E402
-from proteus_utils.metrics import pearson_r  # noqa: E402
+from proteus.data.store import REFERENCE_SCALARS, SCALAR_FEATURES, open_store  # noqa: E402
+from proteus.model import BioDVN, mixture_quantile  # noqa: E402
+from proteus.training.evaluation import pearson_r  # noqa: E402
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -124,17 +117,17 @@ from proteus_utils.metrics import pearson_r  # noqa: E402
 # All 9 signal channels as stored in Zarr and consumed by the model.
 SIGNAL_DISPLAY_NAMES: List[str] = [
     'GC-Corrected Depth',          # 0
-    'Fragment End Coverage',        # 1
-    'Fragment End Asymmetry',       # 2
+    "5' Fragment End Density",      # 1
+    "3' Fragment End Density",      # 2
     'Phased-Nucleosome Signal',     # 3
-    'Fragment Short:Long Ratio',    # 4
-    'Fragment Length Entropy',      # 5
-    'Fragment Length Diversity',    # 6
+    'Short-Fragment Depth',         # 4
+    'Long-Fragment Depth',          # 5
+    'Gini Difference from Flanks',  # 6
     'Peak Calls',                   # 7
-    'NaN Mask',                     # 8 — binary bookkeeping channel
+    'Fragment-Length Unavailable',  # 8 — binary bookkeeping channel
 ]
 
-# The 8 biological signal channels (dropping the NaN mask).
+# The 8 biological signal channels (dropping the fragment-length-unavailable mask).
 BIOLOGICAL_SIGNAL_NAMES: List[str] = SIGNAL_DISPLAY_NAMES[:8]
 
 NUCLEOTIDE_NAMES: List[str] = ['A', 'C', 'G', 'T']
@@ -142,22 +135,21 @@ NUCLEOTIDE_NAMES: List[str] = ['A', 'C', 'G', 'T']
 # Combined signal (bio only) + nucleotide labels for heatmaps.
 SIGNAL_AND_SEQ_DISPLAY_NAMES: List[str] = BIOLOGICAL_SIGNAL_NAMES + ['Reference Sequence']
 
-TSS_FEATURE_NAMES: List[str] = [
-    'fl-mean', 'fl-stdev', 'fl-skew', 'fl-kurtosis',
-    'fl-subnucleosomal-ratio', 'fl-entropy', 'fl-gini-simpson',
-    'pn-compaction-score', 'pn-mean-spacing', 'pn-mean-amplitude',
-    'mean-region-depth',
-]
+# Scalar names follow the store's feature order, which is part of the model contract.
+TSS_FEATURE_NAMES: List[str] = list(SCALAR_FEATURES)
 
-GB_FEATURE_NAMES: List[str] = TSS_FEATURE_NAMES  # identical 11-feature set
+GB_FEATURE_NAMES: List[str] = TSS_FEATURE_NAMES  # identical feature set
 
-REF_SCALAR_NAMES: List[str] = ['num_exons', 'transcript_length', 'mRNA_length']
+REF_SCALAR_NAMES: List[str] = list(REFERENCE_SCALARS)
+
+# log1p of the raw region depth: the only scalar stored without z-scoring.
+_RAW_DEPTH_INDEX: int = TSS_FEATURE_NAMES.index('mean-region-depth')
 
 # Model input groups in Captum tuple order:
 #   0: TSS_signals      (batch, 2000, 9)
 #   1: TSS_nucleotides  (batch, 2000, 4)
-#   2: TSS_features     (batch, 11)
-#   3: GB_features      (batch, 11)
+#   2: TSS_features     (batch, 12)
+#   3: GB_features      (batch, 12)
 #   4: ref_scalars      (batch, 3)
 INPUT_GROUP_NAMES: List[str] = [
     'TSS_signals', 'TSS_nucleotides', 'TSS_features', 'GB_features', 'ref_scalars',
@@ -196,93 +188,12 @@ TARGET_DYNAMIC_GENE_NAMES: List[str] = [
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#                         MODEL LOADING
-# ═══════════════════════════════════════════════════════════════════════════
-
-def load_model(
-    weights_path: str,
-    config_path: Optional[str] = None,
-    device: Optional[torch.device] = None,
-) -> BioDVN:
-    """Load a trained BioDVN model from a ``.pt`` state-dict checkpoint.
-
-    Args:
-        weights_path: Path to the ``.pt`` file containing the model
-            ``state_dict`` (as saved by ``torch.save(model.state_dict(), …)``).
-        config_path: Optional path to ``model_config.json``.  If *None* the
-            function looks for ``model_config.json`` in the same directory as
-            *weights_path*.  Interpretation requires that config file so the
-            saved architecture can be reconstructed exactly.
-        device: Target device.  Defaults to CUDA if available, else CPU.
-
-    Returns:
-        The model in **eval** mode on *device*.
-    """
-    if device is None:
-        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-    # Resolve config
-    if config_path is None:
-        candidate = os.path.join(os.path.dirname(weights_path), 'model_config.json')
-        if os.path.isfile(candidate):
-            config_path = candidate
-
-    if config_path is None:
-        raise FileNotFoundError(
-            'Interpretation requires model_config.json next to the checkpoint so '
-            'the current BioDVN architecture can be reconstructed exactly. '
-            f'Missing config for checkpoint: {weights_path}'
-        )
-
-    with open(config_path, 'r') as f:
-        cfg_raw = json.load(f)
-    allowed = set(BioDVNConfig.__dataclass_fields__.keys())
-    cfg = {k: v for k, v in cfg_raw.items() if k in allowed}
-    model_config = BioDVNConfig(**cfg)
-
-    channel_mode = model_config.channel_mode
-    channel_mode_to_model_name = {
-        channel_mode_for_model('BioDVN'): 'BioDVN',
-        channel_mode_for_model('BioDVN_NoSeq'): 'BioDVN_NoSeq',
-        channel_mode_for_model('BioDVN_OnlySeq'): 'BioDVN_OnlySeq',
-    }
-    model_name = channel_mode_to_model_name.get(channel_mode)
-    if model_name is None:
-        raise ValueError(
-            f'Unsupported channel_mode {channel_mode!r} in {config_path}. '
-            'Interpretation currently supports BioDVN all/no_seq/only_seq.'
-        )
-
-    ModelClass = get_model_instance(model_name)
-    model = ModelClass(model_config).to(device)
-    state = torch.load(weights_path, map_location=device, weights_only=False)
-    # Checkpoints saved by Trainer include a nested dict; plain state-dicts
-    # (from Proteus.py full-train) are loaded directly.
-    if isinstance(state, dict) and 'model_state_dict' in state:
-        state = state['model_state_dict']
-    try:
-        model.load_state_dict(state, strict=True)
-    except RuntimeError as exc:
-        raise RuntimeError(
-            f'Checkpoint/config mismatch for interpretation model load. '
-            f'weights={weights_path}, config={config_path}. '
-            'This usually means the BioDVN architecture changed or the wrong '
-            'checkpoint/config pair was supplied.'
-        ) from exc
-    model.eval()
-    return model
-
-
-# ═══════════════════════════════════════════════════════════════════════════
 #                          DATA LOADING
 # ═══════════════════════════════════════════════════════════════════════════
 
-# Approximate bytes per gene loaded into RAM:
-#   TSS_signals(2000×9) + TSS_nucleotides(2000×4) + TSS_features(11)
-#   + GB_features(11) + ref_scalars(3) + TFX_label(1)
-#   + tumor_exp(1) + background_exp(1)
-# = 26,028 float32 values × 4 bytes ≈ 104 KB/gene
-_BYTES_PER_GENE = 26_028 * 4
+# float32 values held in RAM per gene: the signal and nucleotide profiles, both
+# scalar blocks, the reference scalars, and the TFX and two expression labels.
+_BYTES_PER_GENE = (2000 * (9 + 4) + 2 * len(SCALAR_FEATURES) + len(REFERENCE_SCALARS) + 3) * 4
 
 
 def load_interpretation_data(
@@ -308,8 +219,8 @@ def load_interpretation_data(
 
             TSS_signals      (N, 2000, 9)   float32
             TSS_nucleotides  (N, 2000, 4)   float32
-            TSS_features     (N, 11)        float32
-            GB_features      (N, 11)        float32
+            TSS_features     (N, 12)        float32
+            GB_features      (N, 12)        float32
             ref_scalars      (N, 3)         float32
             TFX_label        (N,)           float32
             tumor_exp        (N,)           float32
@@ -352,8 +263,8 @@ def load_interpretation_data(
         if n_stores > 1 and idx % 20 == 0:
             print(f'  Loading zarr store {idx}/{n_stores} '
                   f'({total_loaded:,} genes so far)...')
-        store = zarr.open(zpath, mode='r')
-        flat = store['flat'] if 'flat' in store else store
+        store = open_store(Path(zpath))
+        flat = store['flat']
 
         store_gene_count = int(flat['TSS_signals'].shape[0])
         n_genes = min(store_gene_count, genes_per_store)
@@ -363,40 +274,13 @@ def load_interpretation_data(
             store_rng.choice(store_gene_count, size=n_genes, replace=False)
         )
 
-        all_arrays['TSS_signals'].append(flat['TSS_signals'][gene_indices].astype(np.float32))
-        all_arrays['TSS_nucleotides'].append(flat['TSS_nucleotides'][gene_indices].astype(np.float32))
-        tss_feat = flat['TSS_features'][gene_indices].astype(np.float32)
-        if tss_feat.ndim != 2 or int(tss_feat.shape[1]) != 11:
-            raise ValueError(
-                f"Expected TSS_features shape (n_genes, 11) in {zpath}, got {tuple(tss_feat.shape)}"
-            )
-        all_arrays['TSS_features'].append(tss_feat)
-        all_arrays['GB_features'].append(flat['GB_features'][gene_indices].astype(np.float32))
-        all_arrays['ref_scalars'].append(flat['ref_scalars'][gene_indices].astype(np.float32))
-        all_arrays['TFX_label'].append(flat['TFX_label'][gene_indices].astype(np.float32))
+        for key in all_arrays:
+            all_arrays[key].append(flat[key][gene_indices].astype(np.float32))
+        all_gene_names.extend(str(gene) for gene in store['gene_names'][gene_indices])
 
-        if 'tumor_exp' in flat:
-            all_arrays['tumor_exp'].append(flat['tumor_exp'][gene_indices].astype(np.float32))
-        else:
-            all_arrays['tumor_exp'].append(np.full(n_genes, np.nan, dtype=np.float32))
-        if 'background_exp' in flat:
-            all_arrays['background_exp'].append(flat['background_exp'][gene_indices].astype(np.float32))
-        else:
-            all_arrays['background_exp'].append(np.full(n_genes, np.nan, dtype=np.float32))
-
-        # Gene names
-        if 'gene_names' in store:
-            gene_names_arr = store['gene_names'][gene_indices]
-            names = [str(g) for g in gene_names_arr]
-        else:
-            names = [f'gene_{i}' for i in range(n_genes)]
-        all_gene_names.extend(names)
-
-        # Sample name
-        sample_name = store.attrs.get('sample_name', Path(zpath).stem.replace('.zarr', ''))
         zarr_path = Path(zpath)
         cohort_name = zarr_path.parent.parent.name if zarr_path.parent.name == 'zarr_files' else 'Unknown'
-        all_sample_names.extend([str(sample_name)] * n_genes)
+        all_sample_names.extend([str(store.attrs['sample_name'])] * n_genes)
         all_cohort_names.extend([str(cohort_name)] * n_genes)
         total_loaded += n_genes
 
@@ -434,8 +318,8 @@ def subsample(
     """
     rng = np.random.default_rng(seed)
 
-    # mean-region-depth is the last (index 10) TSS feature, stored as log1p
-    depth_col = data['TSS_features'][:, 10]
+    # mean-region-depth is stored as log1p
+    depth_col = data['TSS_features'][:, _RAW_DEPTH_INDEX]
     log_min = np.log1p(min_depth) if min_depth > 0 else -np.inf
 
     tumor_exp = data['tumor_exp']
@@ -477,7 +361,7 @@ def subsample_disjoint_pair(
     """Return disjoint background/test subsamples from a shared valid pool."""
     rng = np.random.default_rng(seed)
 
-    depth_col = data['TSS_features'][:, 10]
+    depth_col = data['TSS_features'][:, _RAW_DEPTH_INDEX]
     log_min = np.log1p(min_depth) if min_depth > 0 else -np.inf
     tumor_exp = data['tumor_exp']
 
@@ -628,8 +512,7 @@ class _TumorMeanWrapper(nn.Module):
             'GB_features': gb_features,
             'ref_scalars': ref_scalars,
         }
-        predictions, _ = self.model(features, return_internal_loss=False)
-        return predictions['tumor_exp'].squeeze(-1)  # (batch,)
+        return self.model(features)['tumor_exp'].squeeze(-1)  # (batch,)
 
 
 class _TumorMeanColumnWrapper(_TumorMeanWrapper):
@@ -689,12 +572,11 @@ def plot_signal_conv1d_filters(model: BioDVN, folder_path: Optional[str] = None)
     if sp.conv1d_signals is None:
         print('  [skip] Signal Conv1d filters unavailable for this channel mode')
         return
-    n_channels = sp.n_signal_channels
-    signal_filters = sp.signal_filters
-    ksize = sp.signal_ksize
-
-    # Extract weight from the Conv1d inside the Sequential
+    # The grouped Conv1d holds each channel's filters contiguously.
     conv1d = sp.conv1d_signals[0]
+    n_channels = conv1d.groups
+    signal_filters = conv1d.out_channels // conv1d.groups
+    ksize = conv1d.kernel_size[0]
     w_all = _get_conv_weights(conv1d)  # (n_channels * signal_filters, 1, ksize)
 
     # Slice per channel (grouped conv layout)
@@ -1186,6 +1068,8 @@ def _run_attribution(
         raise ValueError(f"Unknown attribution method: {method!r}")
 
     n_test = test_tensors[0].shape[0]
+    # Filled batch by batch at fixed positions: one allocation per input
+    # group instead of re-copying everything gathered so far on every batch.
     attr_accum: Optional[List[np.ndarray]] = None
 
     for start in range(0, n_test, batch_size):
@@ -1232,12 +1116,9 @@ def _run_attribution(
         batch_np = normalised_batch
 
         if attr_accum is None:
-            attr_accum = batch_np
-        else:
-            attr_accum = [
-                np.concatenate([prev, cur], axis=0)
-                for prev, cur in zip(attr_accum, batch_np)
-            ]
+            attr_accum = [np.empty((n_test,) + arr.shape[1:], dtype=arr.dtype) for arr in batch_np]
+        for accumulated, arr in zip(attr_accum, batch_np):
+            accumulated[start:end] = arr
 
         print(f'\r  Attribution: {end:,}/{n_test:,} genes ({100*end/n_test:.0f}%)', end='', flush=True)
 
@@ -1409,7 +1290,7 @@ def _predict_tumor_expression(
             'ref_scalars': torch.from_numpy(data['ref_scalars'][start:end]).to(device),
         }
         with torch.no_grad():
-            batch_preds, _ = model(features, return_internal_loss=False)
+            batch_preds = model(features)
         preds.append(batch_preds['tumor_exp'].detach().cpu().numpy().squeeze(-1))
     return np.concatenate(preds, axis=0)
 
@@ -1621,15 +1502,18 @@ def plot_scalar_summary(
     # GB attribution magnitudes, grouped as depth → fl-* → pn-*.
     # Within each group, features are sorted ascending by GB mean|attr|
     # so the most important feature in each group sits at the top.
-    gb_mean_abs = np.abs(attributions[3]).mean(axis=0)  # (11,)
-    _depth_idx = [10]
-    _fl_idx = list(range(0, 7))
-    _pn_idx = list(range(7, 10))
-    # Sort within each group by ascending GB importance (top = highest)
-    _fl_sorted = sorted(_fl_idx, key=lambda i: gb_mean_abs[i])
-    _pn_sorted = sorted(_pn_idx, key=lambda i: gb_mean_abs[i])
+    gb_mean_abs = np.abs(attributions[3]).mean(axis=0)
+
+    def _group_sorted(selects: Callable[[str], bool]) -> List[int]:
+        indices = [i for i, name in enumerate(TSS_FEATURE_NAMES) if selects(name)]
+        return sorted(indices, key=lambda i: gb_mean_abs[i])
+
     # Bottom-to-top: pn (least→most), fl (least→most), depth
-    shared_11_order = np.array(_pn_sorted + _fl_sorted + _depth_idx)
+    shared_scalar_order = np.array(
+        _group_sorted(lambda name: name.startswith('pn-'))
+        + _group_sorted(lambda name: name.startswith('fl-'))
+        + _group_sorted(lambda name: name.endswith('region-depth'))
+    )
 
     # Keep attribution_* beeswarm outputs on a consistent interpretation scale.
     shared_xlim = (-3.0, 3.0)
@@ -1639,19 +1523,17 @@ def plot_scalar_summary(
         mean_abs = np.abs(attr_vals).mean(axis=0)
 
         # TSS/GB: use shared grouped order; other groups: default sort
-        if n_features == 11 and group_name in ('TSS_features', 'GB_features'):
-            order = shared_11_order
-        else:
-            order = np.argsort(mean_abs)  # ascending
-
-        # Z-scale mean-region-depth (index 10) which is *not* pre-scaled.
-        # It is stored as log1p(depth); standardise to zero-mean, unit-var.
         feat_vals = feat_vals.copy()
-        if feat_vals.shape[1] > 10:
-            col = feat_vals[:, 10]
+        if group_name in ('TSS_features', 'GB_features'):
+            order = shared_scalar_order
+            # Raw log1p depth is the one scalar stored without z-scoring;
+            # standardise it so its colours share the scale of the others.
+            col = feat_vals[:, _RAW_DEPTH_INDEX]
             mu, sigma = col.mean(), col.std()
             if sigma > 1e-8:
-                feat_vals[:, 10] = (col - mu) / sigma
+                feat_vals[:, _RAW_DEPTH_INDEX] = (col - mu) / sigma
+        else:
+            order = np.argsort(mean_abs)  # ascending
 
         # Symmetric colour limits centred at 0 for z-scored features.
         # Cap the effective colour range at +/-1.5 so the beeswarm keeps a
@@ -1718,8 +1600,8 @@ def plot_scalar_bars(
 
     1. **scalar_feature_importance.png** — Per-feature horizontal bar chart
        with all model inputs on the *same x-axis scale*:
-       8 biological signal channels, reference sequence, 11 TSS scalars,
-       11 GB scalars, and 3 reference scalars.
+       8 biological signal channels, reference sequence, the TSS scalars,
+       the GB scalars, and 3 reference scalars.
 
     2. **group_importance_summary.png** — Five bars showing the *total*
        mean |attribution| for each input group: Signals, Sequence,
@@ -1733,8 +1615,8 @@ def plot_scalar_bars(
     nuc_sum = np.abs(nuc_attr).sum(axis=-1).mean(axis=(0,)).mean()  # scalar
 
     # Scalar groups
-    tss_mean = np.abs(attributions[2]).mean(axis=0)  # (11,)
-    gb_mean  = np.abs(attributions[3]).mean(axis=0)  # (11,)
+    tss_mean = np.abs(attributions[2]).mean(axis=0)
+    gb_mean  = np.abs(attributions[3]).mean(axis=0)
     ref_mean = np.abs(attributions[4]).mean(axis=0)  # (3,)
 
     # ── Figure 1: all features on one scale ──
@@ -1996,7 +1878,7 @@ def _build_dynamic_gene_frame(
     min_depth: float = 10.0,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Build row-level and gene-level truth-centered dynamic summaries."""
-    depth_col = np.asarray(data['TSS_features'][:, 10], dtype=np.float32)
+    depth_col = np.asarray(data['TSS_features'][:, _RAW_DEPTH_INDEX], dtype=np.float32)
     truth = np.asarray(data['tumor_exp'], dtype=np.float32)
     pred = np.asarray(tumor_pred, dtype=np.float32)
     log_min = np.log1p(min_depth) if min_depth > 0 else -np.inf
@@ -3612,7 +3494,7 @@ def reduction_activation_analysis(
         end = min(start + fwd_batch, n_total)
         batch_feat = {k: v[start:end] for k, v in features.items()}
         with torch.no_grad():
-            model(batch_feat, return_internal_loss=False)
+            model(batch_feat)
 
     for h in hooks:
         h.remove()
@@ -3860,7 +3742,7 @@ def latent_space_umap(
 
         h_t = model.tumor_encoder.register_forward_hook(_tumor_hook)
         with torch.no_grad():
-            preds, _ = model(batch_feat, return_internal_loss=False)
+            preds = model(batch_feat)
         h_t.remove()
 
         z_tumor_mean_parts.append(z_tumor_chunk)

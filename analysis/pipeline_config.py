@@ -1,9 +1,24 @@
+"""Groups, cohorts, model views and prediction inputs of the manuscript analysis.
+
+Benchmark methods and their prediction files are registered in
+``analysis/comparators.py``; this module names the views drawn from them.
+"""
+
 from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
+from analysis.cohorts import PATIENT_BENCHMARK_COHORTS as _PATIENT_BENCHMARK_COHORTS
+
+__all__ = [
+    "SECTION_OUTPUT_DIRS", "BENCHMARK_COMPLETE_MODELS", "BENCHMARK_SUBSET_MODELS", "SAMPLE_INVARIANT_MODELS", "PATIENT_BENCHMARK_COHORTS",
+    "VALIDATION_PATIENT_HOLDOUT_COHORTS", "VALIDATION_PATIENT_CV_COHORTS", "VALIDATION_PDX_COHORTS",
+    "VALIDATION_PATIENT_HOLDOUT_PATHS", "VALIDATION_CUP_PATH", "TDS_CV_FOLD_TUMOR_PREDICTION_PATHS", "VALIDATION_PDX_HOLDOUT_PATHS",
+    "DISCOVERY_COHORTS", "DISCOVERY_PROTEUS_PATHS", "benchmark_model_views",
+]
 
 SECTION_OUTPUT_DIRS: Dict[str, str] = {
+    "Audit": "Audit",
     "Examples": "Examples",
     "Benchmarking_Synthetic": "Benchmarking_Synthetic",
     "Benchmarking_Patient": "Benchmarking_Patient",
@@ -14,74 +29,44 @@ SECTION_OUTPUT_DIRS: Dict[str, str] = {
 }
 
 
+# Panel order of the benchmark models, used wherever models are drawn or listed side by side.
+# COMPLETE draws every registered method, the three EPIC-Seq scores and the training-mean
+# baseline; SUBSET is the shortlist of the main comparisons. A model without predictions for
+# a dataset is reported as a missing input and left out.
 BENCHMARK_COMPLETE_MODELS: List[str] = [
     "Proteus",
+    "Proteus_ScalarsOnly",
     "Proteus_NoSeq",
+    "Proteus_SignalsOnly",
+    "Proteus_SignalsTSS",
     "Proteus_OnlySeq",
+    "Proteus_Point",
+    "XGBoost_Full",
     "XGBoost",
+    "APEX",
     "EPIC_GEP",
-    "EPIC_NDR",
     "EPIC_PFE",
-    "Naive",
+    "EPIC_NDR",
+    "kNN_cfDNA",
+    "TrainingMean",
 ]
 
 
 BENCHMARK_SUBSET_MODELS: List[str] = [
     "Proteus",
     "XGBoost",
+    "APEX",
     "EPIC_GEP",
-    "Naive",
+    "TrainingMean",
 ]
 
-
-# Prediction inputs are resolved relative to PROJECT_ROOT and are restricted
-# to the canonical training/holdout result trees.
-SYNTHETIC_PROTEUS_MODEL_PATHS: Dict[str, str] = {
-    "Proteus": "results_holdout/BioDVN/PHS/predictions_tumor.tsv",
-    "Proteus_NoSeq": "results_holdout/BioDVN_NoSeq/PHS/predictions_tumor.tsv",
-    "Proteus_OnlySeq": "results_holdout/BioDVN_OnlySeq/PHS/predictions_tumor.tsv",
-}
+# Models whose prediction for a gene is the same in every sample (sequence alone, the training
+# mean): a correlation across samples within a gene is undefined for them, so they are left
+# out of the per-gene correlation distributions.
+SAMPLE_INVARIANT_MODELS: Tuple[str, ...] = ("Proteus_OnlySeq", "TrainingMean")
 
 
-SYNTHETIC_XGB_PATH: str = "results_holdout/XGBoost/PHS/predictions_tumor.tsv"
-SYNTHETIC_EPIC_PATH: str = "results_holdout/EPIC-Seq/PHS/EPICSeqInferredExpressionValues.txt"
-
-
-PATIENT_BENCHMARK_COHORTS: List[str] = ["CRPC-WCDT", "BLCA-RA"]
-
-
-PATIENT_PROTEUS_MODEL_PATHS: Dict[str, Dict[str, str]] = {
-    "CRPC-WCDT": {
-        "Proteus": "results_holdout/BioDVN/CRPC-WCDT/predictions_tumor.tsv",
-        "Proteus_NoSeq": "results_holdout/BioDVN_NoSeq/CRPC-WCDT/predictions_tumor.tsv",
-        "Proteus_OnlySeq": "results_holdout/BioDVN_OnlySeq/CRPC-WCDT/predictions_tumor.tsv",
-    },
-    "BLCA-RA": {
-        "Proteus": "results_holdout/BioDVN/BLCA-RA/predictions_tumor.tsv",
-        "Proteus_NoSeq": "results_holdout/BioDVN_NoSeq/BLCA-RA/predictions_tumor.tsv",
-        "Proteus_OnlySeq": "results_holdout/BioDVN_OnlySeq/BLCA-RA/predictions_tumor.tsv",
-    },
-}
-
-
-PATIENT_XGB_PATHS: Dict[str, str] = {
-    "CRPC-WCDT": "results_holdout/XGBoost/CRPC-WCDT/predictions_tumor.tsv",
-    "BLCA-RA": "results_holdout/XGBoost/BLCA-RA/predictions_tumor.tsv",
-}
-
-
-PATIENT_EPIC_PATHS: Dict[str, str] = {
-    "CRPC-WCDT": "results_holdout/EPIC-Seq/CRPC-WCDT/EPICSeqInferredExpressionValues.txt",
-    "BLCA-RA": "results_holdout/EPIC-Seq/BLCA-RA/EPICSeqInferredExpressionValues.txt",
-}
-
-
-VALIDATION_PATIENT_COHORTS: List[str] = [
-    "CRPC-WCDT",
-    "BLCA-RA",
-    "CRPC-RA",
-    "SCLC",
-]
+PATIENT_BENCHMARK_COHORTS: List[str] = list(_PATIENT_BENCHMARK_COHORTS)
 
 
 VALIDATION_PATIENT_HOLDOUT_COHORTS: List[str] = ["CRPC-WCDT", "BLCA-RA"]
@@ -93,16 +78,19 @@ VALIDATION_PATIENT_HOLDOUT_PATHS: Dict[str, str] = {
     "CRPC-WCDT": "results_holdout/BioDVN/CRPC-WCDT/predictions_tumor.tsv",
     "BLCA-RA": "results_holdout/BioDVN/BLCA-RA/predictions_tumor.tsv",
 }
+# CUP patients with matched tumor RNA join the cross-cohort panels as held-out samples;
+# every other CUP analysis is in Validation_Patient/CUP.
+VALIDATION_CUP_PATH: str = "results_holdout/BioDVN/CUP/predictions_tumor.tsv"
 
 
 # Canonical pooled TDS OOF predictions used by patient validation,
 # PDX validation, and calibration. These are the exact fold files.
 TDS_CV_FOLD_TUMOR_PREDICTION_PATHS: Dict[int, str] = {
-    1: "results_training/proteus_tds-model_cv/CV-fold_1/validation-fold_1_predictions_tumor.tsv",
-    2: "results_training/proteus_tds-model_cv/CV-fold_2/validation-fold_2_predictions_tumor.tsv",
-    3: "results_training/proteus_tds-model_cv/CV-fold_3/validation-fold_3_predictions_tumor.tsv",
-    4: "results_training/proteus_tds-model_cv/CV-fold_4/validation-fold_4_predictions_tumor.tsv",
-    5: "results_training/proteus_tds-model_cv/CV-fold_5/validation-fold_5_predictions_tumor.tsv",
+    1: "results_training/proteus_tds-model/CV-fold_1/validation-fold_1_predictions_tumor.tsv",
+    2: "results_training/proteus_tds-model/CV-fold_2/validation-fold_2_predictions_tumor.tsv",
+    3: "results_training/proteus_tds-model/CV-fold_3/validation-fold_3_predictions_tumor.tsv",
+    4: "results_training/proteus_tds-model/CV-fold_4/validation-fold_4_predictions_tumor.tsv",
+    5: "results_training/proteus_tds-model/CV-fold_5/validation-fold_5_predictions_tumor.tsv",
 }
 
 
@@ -112,8 +100,10 @@ VALIDATION_PDX_HOLDOUT_PATHS: Dict[str, str] = {
 }
 
 
+# CRPC-Pluvicto reads its tumor fractions from the combined all-cycle table
+# (labels/Pluvicto-Combined_TFX_Subtype.tsv); only cycle 1 samples are analysed.
 DISCOVERY_COHORTS: List[Tuple[str, str | None]] = [
-    ("CRPC-Pluvicto", "CRPC-Pluvicto"),
+    ("CRPC-Pluvicto", "Pluvicto-Combined"),
     ("CRPC-UW", "CRPC-UW"),
 ]
 
@@ -121,19 +111,6 @@ DISCOVERY_COHORTS: List[Tuple[str, str | None]] = [
 DISCOVERY_PROTEUS_PATHS: Dict[str, str] = {
     "CRPC-Pluvicto": "results_holdout/BioDVN/CRPC-Pluvicto/predictions_tumor.tsv",
     "CRPC-UW": "results_holdout/BioDVN/CRPC-UW/predictions_tumor.tsv",
-}
-
-
-DISCOVERY_CROSS_COHORT_DIRNAME: str = "CrossCohort"
-
-
-EPIC_SCORE_COLUMNS: List[str] = ["inferredGEP", "PFE", "NDR_relative_2k"]
-
-
-EPIC_DISPLAY_NAMES: Dict[str, str] = {
-    "inferredGEP": "EPIC_GEP",
-    "PFE": "EPIC_PFE",
-    "NDR_relative_2k": "EPIC_NDR",
 }
 
 

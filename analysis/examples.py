@@ -22,6 +22,21 @@ from .analysis_utils import (
 )
 from .plot_utils import metric_distribution, sample_scatter
 
+__all__ = [
+    'compute_gof',
+    'continuous_cdf',
+    'continuous_pdf',
+    'fit_expression_mixture',
+    'gamma_cdf',
+    'gamma_pdf',
+    'generate_distribution_example',
+    'generate_naive_example',
+    'neg_log_likelihood',
+    'PROJECT_ROOT',
+    'run_examples',
+    'unpack_params',
+]
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -35,12 +50,9 @@ _BLACK = "#000000"
 # Single-gene MDN output-distribution example (gene "AR" in CRPC-RA patients).
 _DIST_EXAMPLE_PDF_NAME = "MDN_Output_Distributions_AR.pdf"
 _DIST_EXAMPLE_GENE = "AR"
-# Ordered ON / OFF / UNCLEAR exemplars (full TSV sample names).
-_DIST_EXAMPLE_SAMPLES = (
-    ("ON", "CRPC-RA_17-113", "#1F77B4"),   # blue
-    ("OFF", "CRPC-RA_18-039", "#FF7F0E"),  # orange
-    ("UNCLEAR", "CRPC-RA_05-144", "#7A7A7A"),  # gray
-)
+_DIST_EXAMPLE_COHORT_PREFIX = "CRPC-RA_"
+# Exemplar labels and colours, in legend order.
+_DIST_EXAMPLE_COLORS = {"ON": "#1F77B4", "OFF": "#FF7F0E", "UNCLEAR": "#7A7A7A"}
 _DIST_EXAMPLE_CI = (0.05, 0.95)  # reported 90% credible interval
 _SCATTER_TICKS = [0.0, 3.0, 6.0, 9.0, 12.0, 15.0]
 _SPEARMAN_TICKS = [-1.0, -0.5, 0.0, 0.5, 1.0]
@@ -816,13 +828,25 @@ def _mdn_example_scalar(wide: Optional[pd.DataFrame], gene: str, sample: str, *,
     return value
 
 
+def _distribution_example_samples(activity_odds_ratio: pd.Series) -> Dict[str, str]:
+    """The ON, OFF and UNCLEAR exemplars: the samples with the largest, the smallest and the nearest-zero odds ratio."""
+    finite = activity_odds_ratio[np.isfinite(activity_odds_ratio.to_numpy(dtype=np.float64))]
+    if len(finite) < 3:
+        raise ValueError(f"The MDN example needs three samples with a finite activity odds ratio, found {len(finite)}")
+    on, off = str(finite.idxmax()), str(finite.idxmin())
+    unclear = str(finite.drop(index=[on, off]).abs().idxmin())
+    return {"ON": on, "OFF": off, "UNCLEAR": unclear}
+
+
 def generate_distribution_example(out_dir: str, cv_full: Dict[str, Any], overwrite: bool) -> None:
     """Plot normalized MDN output distributions for ON/OFF/UNCLEAR exemplars.
 
     Renders the smooth continuous portion of the hurdle-gamma-normal mixture for
     gene ``AR`` in three CRPC-RA patients, each normalized to unit area, with a
     lighter same-color fill spanning the reported 90% credible interval and a
-    dotted point-estimate line.
+    dotted point-estimate line. The patients are the extremes of the model's
+    own call: the most positive, the most negative and the nearest-zero
+    activity odds ratio of the gene among the held-out-fold predictions.
     """
     examples_dir = ensure_dir(str(Path(out_dir)))
     pdf_path = Path(examples_dir) / _DIST_EXAMPLE_PDF_NAME
@@ -840,8 +864,15 @@ def generate_distribution_example(out_dir: str, cv_full: Dict[str, Any], overwri
         quantiles=_DIST_EXAMPLE_CI,
     )
 
+    activity_odds_ratio_wide = cv_full.get("activity_odds_ratio_wide")
+    if activity_odds_ratio_wide is None or gene not in activity_odds_ratio_wide.index:
+        raise ValueError(f"MDN example requires the activity odds ratio of {gene}")
+    cohort_samples = [sample for sample in activity_odds_ratio_wide.columns if str(sample).startswith(_DIST_EXAMPLE_COHORT_PREFIX)]
+    exemplars = _distribution_example_samples(pd.to_numeric(activity_odds_ratio_wide.loc[gene, cohort_samples], errors="coerce"))
+
     records = []
-    for label, sample, color in _DIST_EXAMPLE_SAMPLES:
+    for label, color in _DIST_EXAMPLE_COLORS.items():
+        sample = exemplars[label]
         pi_gamma = _mdn_example_scalar(cv_full.get("pi_gamma_wide"), gene, sample, name="pi_gamma")
         pi_normal = _mdn_example_scalar(cv_full.get("pi_normal_wide"), gene, sample, name="pi_normal")
         beta = _mdn_example_scalar(cv_full.get("gamma_beta_wide"), gene, sample, name="gamma_beta")

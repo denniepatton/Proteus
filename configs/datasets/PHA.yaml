@@ -1,0 +1,14 @@
+# PHA.yaml
+# "Patient - HD - Admixtures" dataset of Patient+HD mixtures for use in benchmarking
+
+name: PHA
+
+# Profile directories, relative to input_dir
+tss_dir: "Admix_data/PHA/Triton_TSS/results/"
+gb_dir: "Admix_data/PHA/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: null
+  tumor_exp: null
+  background_exp: null

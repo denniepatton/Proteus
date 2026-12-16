@@ -1,0 +1,14 @@
+# SCLC.yaml
+# Small Cell Lung Cancer patient dataset
+
+name: SCLC
+
+# Profile directories, relative to input_dir
+tss_dir: "SCLC-Patient_data/Triton_TSS/results/"
+gb_dir: "SCLC-Patient_data/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: "SCLC_TFX_Subtype.tsv"
+  tumor_exp: "SCLC_Log2CPMplus1.tsv"
+  background_exp: null

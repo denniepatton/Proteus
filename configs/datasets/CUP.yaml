@@ -1,0 +1,14 @@
+# CUP.yaml
+# Cancer of Unknown Primary(CUP) dataset
+
+name: CUP
+
+# Profile directories, relative to input_dir
+tss_dir: "CUP_data/Triton_TSS/results/"
+gb_dir: "CUP_data/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: "CUP_TFX_Subtype.tsv"
+  tumor_exp: "CUP_Log2CPMplus1.tsv"
+  background_exp: null

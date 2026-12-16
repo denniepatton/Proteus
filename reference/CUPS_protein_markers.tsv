@@ -1,0 +1,177 @@
+cfdna_sample_id	cfdna_prj_id	cup_id	subject_id	mapping_status	marker	gene_symbols	assay_type	expression_analysis_class	status	binary_positive	value_fig6e_raw	value_fig3c_raw	source_conflict	source_refs	notes
+202405_ctwgs_PRJ220396_tumor	PRJ220396	CUP1181	1181	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B22	NA
+202405_ctwgs_PRJ220396_tumor	PRJ220396	CUP1181	1181	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C22	NA
+202405_ctwgs_PRJ220396_tumor	PRJ220396	CUP1181	1181	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!E22	NA
+202405_ctwgs_PRJ220396_tumor	PRJ220396	CUP1181	1181	confirmed_public_EGA	NE markers	NA	composite_IHC	panel_only	positive	1	Positive	NA	false	Fig6e!N22	Individual neuroendocrine stains are unspecified; use a predefined NE program, not invented single-protein calls.
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!B7;Fig3c!C34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!C7;Fig3c!D34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!E7;Fig3c!G34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	SATB2	SATB2	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!F7;Fig3c!H34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!G7;Fig3c!J34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!H7;Fig3c!K34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!I7;Fig3c!M34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	NAPSIN A	NAPSA	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!M7;Fig3c!Q34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	NE markers	NA	composite_IHC	panel_only	positive	1	Positive	Y	false	Fig6e!N7;Fig3c!R34	Individual neuroendocrine stains are unspecified; use a predefined NE program, not invented single-protein calls.
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	PDL1	CD274	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!Q7;Fig3c!W34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	ALK	ALK	protein_expression	single_gene	negative	0	NA	N	false	Fig3c!V34	NA
+202405_ctwgs_PRJ211051_tumor	PRJ211051	CUP1184	1184	confirmed_public_EGA	TMPRSS2-ERG ISH	TMPRSS2;ERG	fusion_ISH	not_protein	positive	1	NA	Y	false	Fig3c!AA34	Preserved for completeness; exclude from protein-expression validation.
+202405_ctwgs_PRJ220397_tumor	PRJ220397	CUP1132	1132	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B11	NA
+202405_ctwgs_PRJ220397_tumor	PRJ220397	CUP1132	1132	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C11	NA
+202405_ctwgs_PRJ220397_tumor	PRJ220397	CUP1132	1132	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!E11	NA
+202405_ctwgs_PRJ220397_tumor	PRJ220397	CUP1132	1132	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H11	NA
+202405_ctwgs_PRJ220397_tumor	PRJ220397	CUP1132	1132	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!J11	NA
+202405_ctwgs_PRJ220405_tumor	PRJ220405	CUP1120	1120	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B20	NA
+202405_ctwgs_PRJ220405_tumor	PRJ220405	CUP1120	1120	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!C20	NA
+202405_ctwgs_PRJ220405_tumor	PRJ220405	CUP1120	1120	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!E20	NA
+202405_ctwgs_PRJ220405_tumor	PRJ220405	CUP1120	1120	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H20	NA
+202405_ctwgs_PRJ220407_tumor	PRJ220407	CUP1094	1094	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B15	NA
+202405_ctwgs_PRJ220407_tumor	PRJ220407	CUP1094	1094	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C15	NA
+202405_ctwgs_PRJ220407_tumor	PRJ220407	CUP1094	1094	confirmed_public_EGA	FGFR2 ISH	FGFR2	ISH_unspecified	not_protein	positive	1	Positive	NA	false	Fig6e!W15	Preserved for completeness; exclude from protein-expression validation.
+202405_ctwgs_PRJ220403_tumor	PRJ220403	CUP1130	1130	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B24	NA
+202405_ctwgs_PRJ220403_tumor	PRJ220403	CUP1130	1130	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C24	NA
+202405_ctwgs_PRJ220403_tumor	PRJ220403	CUP1130	1130	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E24	NA
+202405_ctwgs_PRJ220403_tumor	PRJ220403	CUP1130	1130	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!I24	NA
+202405_ctwgs_PRJ220403_tumor	PRJ220403	CUP1130	1130	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!K24	NA
+202405_ctwgs_PRJ220403_tumor	PRJ220403	CUP1130	1130	confirmed_public_EGA	NAPSIN A	NAPSA	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!M24	NA
+202405_ctwgs_PRJ220403_tumor	PRJ220403	CUP1130	1130	confirmed_public_EGA	Vimentin	VIM	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!P24	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!B19;Fig3c!C11	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!C19;Fig3c!D11	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!E19;Fig3c!G11	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!G19;Fig3c!J11	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!H19;Fig3c!K11	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!I19;Fig3c!M11	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!J19	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!K19;Fig3c!O11	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	PR	PGR	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!L19	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	PDL1	CD274	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!Q19	NA
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R19	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ211052_tumor	PRJ211052	CUP1226	1226	confirmed_public_EGA	HER2 ISH	ERBB2	copy_number_ISH	not_protein	positive	1	Positive	NA	false	Fig6e!S19	Preserved for completeness; exclude from protein-expression validation.
+202405_ctwgs_PRJ211055_tumor	PRJ211055	CUP1142	1142	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B23	NA
+202405_ctwgs_PRJ211055_tumor	PRJ211055	CUP1142	1142	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C23	NA
+202405_ctwgs_PRJ211055_tumor	PRJ211055	CUP1142	1142	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E23	NA
+202405_ctwgs_PRJ211055_tumor	PRJ211055	CUP1142	1142	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H23	NA
+202405_ctwgs_PRJ211055_tumor	PRJ211055	CUP1142	1142	confirmed_public_EGA	NAPSIN A	NAPSA	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!M23	NA
+202405_ctwgs_PRJ211055_tumor	PRJ211055	CUP1142	1142	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R23	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ211055_tumor	PRJ211055	CUP1142	1142	confirmed_public_EGA	BRAFv600E	BRAF	mutation_specific_IHC	not_total_expression	positive	1	Positive	NA	false	Fig6e!U23	Mutation-specific staining does not measure total gene expression.
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!B9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!C9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!E9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	SATB2	SATB2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!F9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!G9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!I9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!K9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	PR	PGR	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!L9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	NAPSIN A	NAPSA	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!M9	NA
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R9	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	HER2 ISH	ERBB2	copy_number_ISH	not_protein	negative	0	Negative	NA	false	Fig6e!S9	Preserved for completeness; exclude from protein-expression validation.
+202405_ctwgs_PRJ220400_tumor	PRJ220400	CUP1190	1190	confirmed_public_EGA	BRAFv600E	BRAF	mutation_specific_IHC	not_total_expression	negative	0	Negative	NA	false	Fig6e!U9	Mutation-specific staining does not measure total gene expression.
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!B8;Fig3c!C12	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!C8;Fig3c!D12	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!E8;Fig3c!G12	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!G8;Fig3c!J12	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H8	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!I8;Fig3c!M12	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!J8;Fig3c!N12	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	NAPSIN A	NAPSA	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!M8;Fig3c!Q12	NA
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	NE markers	NA	composite_IHC	panel_only	negative	0	Negative	N	false	Fig6e!N8;Fig3c!R12	Individual neuroendocrine stains are unspecified; use a predefined NE program, not invented single-protein calls.
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	p63/CK5/6	TP63;KRT5;KRT6A;KRT6B;KRT6C	composite_IHC	panel_only	positive	1	NA	Y	false	Fig3c!I12	Composite or unspecified stain; exact individual gene/protein results are unavailable.
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	P40	TP63	isoform_specific_protein	secondary_isoform	positive	1	NA	Y	false	Fig3c!L12	P40 is isoform-specific; total TP63 expression is an imperfect proxy.
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	S100	NA	composite_IHC	panel_only	negative	0	NA	N	false	Fig3c!S12	Composite or unspecified stain; exact individual gene/protein results are unavailable.
+202405_ctwgs_PRJ211050_tumor	PRJ211050	CUP1221	1221	confirmed_public_EGA	MELAN-A	MLANA	protein_expression	single_gene	negative	0	NA	N	false	Fig3c!T12	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!C4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!G4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!I4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!J4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	PDL1	CD274	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!Q4	NA
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R4	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ210842_tumor	PRJ210842	CUP1201	1201	confirmed_public_EGA	HER2 ISH	ERBB2	copy_number_ISH	not_protein	positive	1	Positive	NA	false	Fig6e!S4	Preserved for completeness; exclude from protein-expression validation.
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!B17;Fig3c!C33	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!C17;Fig3c!D33	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E17	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!G17;Fig3c!J33	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!H17	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!I17	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!J17	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!K17	NA
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R17	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ211049_tumor	PRJ211049	CUP1205	1205	confirmed_public_EGA	HER2 ISH	ERBB2	copy_number_ISH	not_protein	positive	1	Positive	Y	false	Fig6e!S17;Fig3c!Y33	Preserved for completeness; exclude from protein-expression validation.
+202405_ctwgs_PRJ210310_tumor	PRJ210310	NA	NA	unresolved	NA	NA	NA	unmapped_sample	unmapped_sample	NA	NA	NA	false	NA	No public EGA cfDNA mapping for PRJ210310. Published 22-case cohort contains CUP1160 / PRJ220394 / EGAN50000084750 instead. Do not equate these IDs without checking the download manifest or BAM metadata.
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!B18	NA
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!C18	NA
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!E18	NA
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!G18	NA
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H18	NA
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!J18	NA
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!K18	NA
+202405_ctwgs_PRJ220398_tumor	PRJ220398	CUP1088	1088	confirmed_public_EGA	PR	PGR	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!L18	NA
+202405_ctwgs_PRJ220402_tumor	PRJ220402	CUP1112	1112	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B5	NA
+202405_ctwgs_PRJ220402_tumor	PRJ220402	CUP1112	1112	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C5	NA
+202405_ctwgs_PRJ220402_tumor	PRJ220402	CUP1112	1112	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E5	NA
+202405_ctwgs_PRJ220402_tumor	PRJ220402	CUP1112	1112	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H5	NA
+202405_ctwgs_PRJ220402_tumor	PRJ220402	CUP1112	1112	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!I5	NA
+202405_ctwgs_PRJ220408_tumor	PRJ220408	CUP1131	1131	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B12	NA
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!B14	NA
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C14	NA
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E14	NA
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H14	NA
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!I14	NA
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	PDL1	CD274	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!Q14	NA
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	BRAFv600E	BRAF	mutation_specific_IHC	not_total_expression	negative	0	Negative	NA	false	Fig6e!U14	Mutation-specific staining does not measure total gene expression.
+202405_ctwgs_PRJ220409_tumor	PRJ220409	CUP1222	1222	confirmed_public_EGA	EBV ISH	NA	viral_ISH	not_protein	positive	1	Positive	NA	false	Fig6e!V14	Preserved for completeness; exclude from protein-expression validation.
+202405_ctwgs_PRJ220395_tumor	PRJ220395	CUP1150	1150	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!B16	NA
+202405_ctwgs_PRJ220395_tumor	PRJ220395	CUP1150	1150	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!C16	NA
+202405_ctwgs_PRJ220395_tumor	PRJ220395	CUP1150	1150	confirmed_public_EGA	P16	CDKN2A	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!D16	NA
+202405_ctwgs_PRJ220395_tumor	PRJ220395	CUP1150	1150	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E16	NA
+202405_ctwgs_PRJ220395_tumor	PRJ220395	CUP1150	1150	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H16	NA
+202405_ctwgs_PRJ220395_tumor	PRJ220395	CUP1150	1150	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!I16	NA
+202405_ctwgs_PRJ220395_tumor	PRJ220395	CUP1150	1150	confirmed_public_EGA	NE markers	NA	composite_IHC	panel_only	positive	1	Positive	NA	false	Fig6e!N16	Individual neuroendocrine stains are unspecified; use a predefined NE program, not invented single-protein calls.
+202405_ctwgs_PRJ220399_tumor	PRJ220399	CUP1169	1169	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!B13	NA
+202405_ctwgs_PRJ220399_tumor	PRJ220399	CUP1169	1169	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!C13	NA
+202405_ctwgs_PRJ220399_tumor	PRJ220399	CUP1169	1169	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!E13	NA
+202405_ctwgs_PRJ220399_tumor	PRJ220399	CUP1169	1169	confirmed_public_EGA	SATB2	SATB2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!F13	NA
+202405_ctwgs_PRJ220399_tumor	PRJ220399	CUP1169	1169	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H13	NA
+202405_ctwgs_PRJ220399_tumor	PRJ220399	CUP1169	1169	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R13	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!B10;Fig3c!C15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!C10;Fig3c!D15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!E10;Fig3c!G15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!G10;Fig3c!J15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!H10;Fig3c!K15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!I10;Fig3c!M15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!J10;Fig3c!N15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!K10;Fig3c!O15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	PR	PGR	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!L10;Fig3c!P15	NA
+202405_ctwgs_PRJ210843_tumor	PRJ210843	CUP1212	1212	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R10	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!B6;Fig3c!C20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!C6;Fig3c!D20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!E6;Fig3c!G20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!G6;Fig3c!J20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!H6;Fig3c!K20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!I6;Fig3c!M20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	negative	0	Negative	N	false	Fig6e!K6;Fig3c!O20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	PDL1	CD274	protein_expression	single_gene	positive	1	Positive	Y	false	Fig6e!Q6;Fig3c!W20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	Y	false	Fig6e!R6;Fig3c!X20	Retained is a panel-level functional readout, not a positive expression call for four separate genes.
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	BRG1	SMARCA4	protein_retention	secondary_functional	positive	1	Positive	Y	false	Fig6e!T6;Fig3c!Z20	Protein retention/loss can be discordant with transcript abundance.
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	INI-1	SMARCB1	protein_retention	secondary_functional	positive	1	NA	Y	false	Fig3c!E20	Protein retention/loss can be discordant with transcript abundance.
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	p63/CK5/6	TP63;KRT5;KRT6A;KRT6B;KRT6C	composite_IHC	panel_only	negative	0	NA	N	false	Fig3c!I20	Composite or unspecified stain; exact individual gene/protein results are unavailable.
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	P40	TP63	isoform_specific_protein	secondary_isoform	negative	0	NA	N	false	Fig3c!L20	P40 is isoform-specific; total TP63 expression is an imperfect proxy.
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	negative	0	NA	N	false	Fig3c!N20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	PR	PGR	protein_expression	single_gene	negative	0	NA	N	false	Fig3c!P20	NA
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	S100	NA	composite_IHC	panel_only	negative	0	NA	N	false	Fig3c!S20	Composite or unspecified stain; exact individual gene/protein results are unavailable.
+202405_ctwgs_PRJ211056_tumor	PRJ211056	CUP1198	1198	confirmed_public_EGA	MELAN-A	MLANA	protein_expression	single_gene	negative	0	NA	N	false	Fig3c!T20	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	CK7	KRT7	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!B3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	CK20	KRT20	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!C3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	CDX2	CDX2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!E3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	GATA3	GATA3	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!G3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	TTF1	NKX2-1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!H3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	PAX8	PAX8	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!I3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	HER2	ERBB2	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!J3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	ER	ESR1	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!K3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	PR	PGR	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!L3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	NAPSIN A	NAPSA	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!M3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	EGFR	EGFR	protein_expression	single_gene	positive	1	Positive	NA	false	Fig6e!O3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	PDL1	CD274	protein_expression	single_gene	negative	0	Negative	NA	false	Fig6e!Q3	NA
+202405_ctwgs_PRJ220401_tumor	PRJ220401	CUP1127	1127	confirmed_public_EGA	pMMR	MLH1;PMS2;MSH2;MSH6	protein_retention_panel	not_single_gene	retained	NA	Retained	NA	false	Fig6e!R3	Retained is a panel-level functional readout, not a positive expression call for four separate genes.

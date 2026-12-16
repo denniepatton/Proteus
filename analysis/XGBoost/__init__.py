@@ -1,1 +1,1 @@
-# XGBoost baseline pipeline for Proteus comparison.
+"""XGBoost comparator for the Proteus TDS model (internal analysis only)."""

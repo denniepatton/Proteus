@@ -1,0 +1,14 @@
+# SCLC-PDX.yaml
+# "Small Cell Lung Cancer PDX" dataset of PDX samples for use in model training
+
+name: SCLC-PDX
+
+# Profile directories, relative to input_dir
+tss_dir: "SCLC-PDX_data/Triton_TSS/results/"
+gb_dir: "SCLC-PDX_data/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: "SCLC-PDX_TFX_Subtype.tsv"
+  tumor_exp: "SCLC-PDX_Log2CPMplus1.tsv"
+  background_exp: null

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import warnings
@@ -12,11 +13,72 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from proteus_constants import K_GAMMA
+from proteus.model import K_GAMMA, Y_MAX
+
+from analysis.estimands import MIN_CORRELATION_N, gene_spearman
+
+__all__ = [
+    'benjamini_hochberg',
+    'clean_epicseq_sample_names',
+    'clean_epicseq_sample_names_wcdt',
+    'cohort_summary_table',
+    'compute_activity_odds_ratio_off_curve',
+    'compute_activity_odds_ratio_on_curve',
+    'compute_cox_multivariate',
+    'compute_cox_univariate',
+    'compute_gene_variance',
+    'compute_geneset_score',
+    'compute_logrank_p',
+    'compute_onoff_confusion',
+    'compute_subset_metrics',
+    'CRPC_WCDT_COMPLETE_SAMPLES',
+    'ensure_dir',
+    'exact_lower_quantile',
+    'exact_paired_wilcoxon_pvalue',
+    'EXPRESSION_CEIL',
+    'EXPRESSION_FLOOR',
+    'extract_pluvicto_patient_id',
+    'format_pval',
+    'gene_level_metrics',
+    'gene_list_available',
+    'GENE_SET_BREAKS',
+    'generate_null_predictions',
+    'MDN_DRAW_SEED',
+    'get_gene_list',
+    'gvw_r',
+    'load_cv_predictions_proteus_full_from_paths',
+    'load_gene_list',
+    'load_holdout_predictions_epicseq',
+    'load_holdout_predictions_proteus_full',
+    'load_palette',
+    'load_pdx_truth_for_phs',
+    'load_pluvicto_clinical',
+    'load_pluvicto_outcomes',
+    'load_subtypes',
+    'load_truth',
+    'long_table_columns',
+    'mdn_activity_odds_ratio_wide',
+    'mdn_monte_carlo_sample',
+    'mdn_on_probability_wide',
+    'mdn_pit_values_wide',
+    'mdn_quantile_interval_wide',
+    'pam50_classify_genefu',
+    'parse_phs_sample',
+    'PC_PDX_STUDY',
+    'print_summary_table',
+    'PROJECT_ROOT',
+    'proportional_hazards_tests',
+    'read_long_matrices',
+    'sample_level_metrics',
+    'set_table_cache_dir',
+    'STANDARD_GENE_SETS',
+    'strip_cohort_prefix',
+    'VARIANCE_BINS',
+    'variance_group_metrics',
+]
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-MIN_CORRELATION_N = 5
 
 _GENE_LISTS: Dict[str, List[str]] = {}
 _GENEFU_BRIDGE_CACHE: Optional[Tuple[Any, Any, Any]] = None
@@ -190,12 +252,6 @@ def load_palette() -> Dict[str, str]:
     return dict(zip(df[0], df[1]))
 
 
-def load_fold_splits() -> pd.DataFrame:
-    """Load data/BTS_sample-splits.tsv → DataFrame with Cohort, Sample, Fold."""
-    path = PROJECT_ROOT / "data" / "BTS_sample-splits.tsv"
-    return pd.read_csv(path, sep="\t")
-
-
 # ---------------------------------------------------------------------------
 # Gene-list registry (commonly used sets)
 # ---------------------------------------------------------------------------
@@ -289,150 +345,126 @@ def clean_epicseq_sample_names_wcdt(columns: pd.Index) -> pd.Index:
 # Prediction loading — long → wide
 # ---------------------------------------------------------------------------
 
-def _long_to_wide(df_long: pd.DataFrame, value_col: str) -> pd.DataFrame:
-    """Pivot a long-format predictions DF to wide (genes × samples).
+# Directory for pivoted prediction matrices (set by the command line). Parsing
+# and pivoting the long prediction tables dominates load time, and every group
+# reads the same files, so each (file, columns) pair is pivoted once.
+_TABLE_CACHE_DIR: Optional[Path] = None
+_TABLE_CACHE_VERSION = "3"
 
-    Expects df_long to have gene names as index, a 'sample' column,
-    and ``value_col`` column with numeric values.
+
+def set_table_cache_dir(path: Optional[Union[str, Path]]) -> None:
+    """Cache pivoted prediction matrices under ``path`` (None disables caching)."""
+    global _TABLE_CACHE_DIR
+    _TABLE_CACHE_DIR = None if path is None else Path(path)
+
+
+def _pivot_long(genes: pd.Series, samples: pd.Series, values: Dict[str, np.ndarray], path: Path) -> Dict[str, pd.DataFrame]:
+    """Genes x samples matrices with both axes sorted, as ``DataFrame.pivot`` returns them."""
+    gene_codes, gene_names = pd.factorize(genes, sort=True)
+    sample_codes, sample_names = pd.factorize(samples, sort=True)
+    if (gene_codes < 0).any() or (sample_codes < 0).any():
+        raise ValueError(f"{path} has rows without a gene or sample name.")
+    if np.unique(gene_codes.astype(np.int64) * len(sample_names) + sample_codes).size != len(gene_codes):
+        raise ValueError(f"{path} repeats a gene-sample pair; predictions must hold one row per pair.")
+    matrices = {}
+    for name, column in values.items():
+        matrix = np.full((len(gene_names), len(sample_names)), np.nan, dtype=np.float64)
+        matrix[gene_codes, sample_codes] = column
+        matrices[name] = pd.DataFrame(matrix, index=pd.Index(gene_names, name="gene"), columns=pd.Index(sample_names, name="sample"))
+    return matrices
+
+
+# Mixture parameters that give the predictive CDF at zero.
+_ZERO_MASS_COLUMNS = ("pi_delta", "pi_normal", "normal_mean", "normal_stdev")
+
+
+def exact_lower_quantile(
+    stored_quantile: np.ndarray, pi_delta: np.ndarray, pi_normal: np.ndarray, normal_mean: np.ndarray, normal_stdev: np.ndarray,
+    level: float = 0.05,
+) -> np.ndarray:
+    """A stored lower quantile with its exact value, zero, wherever the predictive CDF at zero reaches ``level``.
+
+    Prediction files written before the quantile solver returned the boundary
+    exactly hold a bisection residue (about 1e-15) there, which puts an RNA
+    value of exactly zero outside an interval that starts at zero. The CDF at
+    zero is the point mass plus the Normal component's mass below zero.
     """
-    df = df_long[[value_col, "sample"]].copy()
-    df.index.name = "gene"
-    df = df.reset_index()
-    wide = df.pivot(index="gene", columns="sample", values=value_col)
-    return wide
+    from scipy.special import ndtr
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cdf_at_zero = pi_delta + pi_normal * ndtr(-normal_mean / normal_stdev)
+    return np.where(cdf_at_zero >= level, 0.0, stored_quantile)
 
 
-def load_cv_predictions_proteus(
-    trial_dir: str,
-    folds: Sequence[int] = (1, 2, 3, 4, 5),
-) -> Tuple[pd.DataFrame, pd.DataFrame, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
-    """Load Proteus CV fold predictions and merge.
+def _table_cache_file(cache_dir: Path, path: Path, columns: Sequence[str], reader: str) -> Path:
+    # A changed input (size or modification time), column set or reader invalidates the cache.
+    stat = path.stat()
+    key = "|".join([str(path.resolve()), str(stat.st_size), str(stat.st_mtime_ns), ",".join(columns), reader, _TABLE_CACHE_VERSION])
+    return cache_dir / "matrices" / f"{hashlib.sha1(key.encode()).hexdigest()}.npz"
 
-    Returns (pred_wide, truth_wide, ci_lo_wide, ci_hi_wide).
-    pred/truth are genes × samples.  ci_lo/ci_hi may be None if unavailable.
+
+def long_table_columns(path: Union[str, Path]) -> List[str]:
+    """Column names of a long prediction table."""
+    return list(pd.read_csv(path, sep="\t", nrows=0).columns)
+
+
+def read_long_matrices(
+    path: Union[str, Path], columns: Sequence[str], reader: str = "long", cache_dir: Optional[Path] = None,
+) -> Dict[str, pd.DataFrame]:
+    """Pivot the requested value columns of a long prediction table to genes x samples.
+
+    ``reader`` is ``long`` (one row per gene and sample, gene in the first
+    column, sample in ``sample``) or ``epic`` (EPIC-Seq: several TSS records
+    per gene and ``Sample``, averaged after discarding infinite values).
+    Every call returns fresh frames, so callers may rename or filter them.
     """
-    pred_parts, truth_parts = [], []
-    ci_lo_parts, ci_hi_parts = [], []
+    path = Path(path)
+    cache_dir = _TABLE_CACHE_DIR if cache_dir is None else cache_dir
+    cached = _table_cache_file(cache_dir, path, columns, reader) if cache_dir is not None else None
+    if cached is not None and cached.exists():
+        with np.load(cached, allow_pickle=False) as stored:
+            genes = pd.Index(stored["genes"], name="gene")
+            samples = pd.Index(stored["samples"], name="sample")
+            return {name: pd.DataFrame(stored[name], index=genes, columns=samples) for name in columns}
 
-    for fold in folds:
-        fold_dir = os.path.join(trial_dir, f"CV-fold_{fold}")
-        path = os.path.join(fold_dir, f"validation-fold_{fold}_predictions_tumor.tsv")
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"Missing Proteus CV prediction: {path}")
-
-        df = pd.read_csv(path, sep="\t", index_col=0)
-        pred_parts.append(_long_to_wide(df, "prediction_mean"))
-        truth_parts.append(_long_to_wide(df, "truth"))
-
-        if "ci_q5" in df.columns and "ci_q95" in df.columns:
-            ci_lo_parts.append(_long_to_wide(df, "ci_q5"))
-            ci_hi_parts.append(_long_to_wide(df, "ci_q95"))
-
-    pred_wide = _merge_wide_folds(pred_parts)
-    truth_wide = _merge_wide_folds(truth_parts)
-
-    ci_lo_wide = _merge_wide_folds(ci_lo_parts) if ci_lo_parts else None
-    ci_hi_wide = _merge_wide_folds(ci_hi_parts) if ci_hi_parts else None
-
-    return pred_wide, truth_wide, ci_lo_wide, ci_hi_wide
-
-
-def _extract_donor_id(pht_sample: str) -> Optional[str]:
-    """Extract the HD-L donor ID (e.g. 'BP1124576_S78') from a PHT sample name.
-
-    PHT sample names look like 'PHT-Fold-1_LuCaP_96-BP1124576_S78'.
-    The donor ID is the portion after the last hyphen-separated PDX name,
-    matching the pattern ``BP\\d+_S\\d+``.
-    """
-    m = re.search(r"(BP\d+_S\d+)$", pht_sample)
-    return m.group(1) if m else None
-
-
-def load_cv_predictions_background(
-    trial_dir: str,
-    folds: Sequence[int] = (1, 2, 3, 4, 5),
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Load background (HD-L) predictions from CV folds, averaged per donor.
-
-    Each fold's ``predictions_background.tsv`` contains the model's
-    background-head predictions for every PHT admixture sample.  Multiple
-    PHT admixtures share the same HD-L donor within a fold, so we
-    average prediction_mean across all PHT samples that share a donor
-    to produce a single predicted profile per donor.
-
-    Returns (pred_wide, truth_wide) — both genes × HD-L donors.
-    """
-    pred_parts: List[pd.DataFrame] = []
-    truth_parts: List[pd.DataFrame] = []
-
-    for fold in folds:
-        fold_dir = os.path.join(trial_dir, f"CV-fold_{fold}")
-        path = os.path.join(fold_dir, f"validation-fold_{fold}_predictions_background.tsv")
-        if not os.path.exists(path):
-            continue
-
-        df = pd.read_csv(path, sep="\t", index_col=0)
-        df["donor"] = df["sample"].map(_extract_donor_id)
-        df = df.dropna(subset=["donor"])
-
-        # Average across PHT admixtures sharing the same donor
-        df.index.name = "gene"
-        df = df.reset_index()
-        pred_avg = df.groupby(["gene", "donor"])["prediction_mean"].mean().reset_index()
-        pred_avg = pred_avg.pivot(index="gene", columns="donor", values="prediction_mean")
-
-        truth_avg = df.groupby(["gene", "donor"])["truth"].mean().reset_index()
-        truth_avg = truth_avg.pivot(index="gene", columns="donor", values="truth")
-
-        pred_parts.append(pred_avg)
-        truth_parts.append(truth_avg)
-
-    if not pred_parts:
-        return pd.DataFrame(), pd.DataFrame()
-
-    pred_wide = _merge_wide_folds(pred_parts)
-    truth_wide = _merge_wide_folds(truth_parts)
-
-    return pred_wide, truth_wide
-
-
-def load_cv_predictions_proteus_full(
-    trial_dir: str,
-    folds: Sequence[int] = (1, 2, 3, 4, 5),
-) -> Dict[str, Any]:
-    """Load Proteus CV fold predictions with full MDN parameter columns.
-
-    Unlike ``load_cv_predictions_proteus`` which returns only pred/truth/CIs,
-    this function loads all MDN output columns, tracks per-fold data
-    separately, and maps samples to fold indices.
-
-    Needed for the reliability model (full MDN feature computation).
-
-    Returns dict with keys:
-        ``pred_wide``         — genes × samples merged point predictions
-        ``truth_wide``        — genes × samples merged truth
-        ``ci_lo_wide``        — genes × samples merged lower quantile (or None)
-        ``ci_hi_wide``        — genes × samples merged upper quantile (or None)
-        ``p0_wide``           — genes × samples merged pi_delta (or None)
-        ``pi_gamma_wide``     — genes × samples merged pi_gamma (or None)
-        ``pi_normal_wide``    — genes × samples merged pi_normal (or None)
-        ``gamma_beta_wide``   — genes × samples merged gamma_beta (or None)
-        ``normal_mean_wide``  — genes × samples merged normal_mean (or None)
-        ``normal_stdev_wide`` — genes × samples merged normal_stdev (or None)
-        ``activity_odds_ratio_wide`` — genes × samples log2((pi_normal + eps) / (1 - pi_normal + eps)) (or None)
-        ``active_confidence_wide`` — genes × samples P(Y >= 2.0) from the raw MDN (or None)
-        ``fold_data``         — {fold_int: dict of per-fold wide DFs}
-        ``sample_fold``       — {sample_name: fold_int}
-    """
-    fold_prediction_paths = {
-        int(fold): os.path.join(
-            trial_dir,
-            f"CV-fold_{int(fold)}",
-            f"validation-fold_{int(fold)}_predictions_tumor.tsv",
+    if reader == "epic":
+        table = pd.read_csv(path, sep="\t", usecols=["gene", "Sample", *columns], dtype={"gene": str, "Sample": str})
+        for name in columns:
+            table[name] = pd.to_numeric(table[name], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        table = table.groupby(["gene", "Sample"], sort=False)[list(columns)].mean().reset_index()
+        matrices = _pivot_long(table["gene"], table["Sample"], {name: table[name].to_numpy() for name in columns}, path)
+    elif reader == "long":
+        header = long_table_columns(path)
+        gene_column = header[0]
+        zero_mass_columns = list(_ZERO_MASS_COLUMNS) if "ci_q5" in columns else []
+        absent = [name for name in zero_mass_columns if name not in header]
+        if absent:
+            raise ValueError(
+                f"{path} has ci_q5 but not the mixture parameters {absent} needed to set its exact value at zero; "
+                "regenerate the predictions with `python -m proteus predict`."
+            )
+        read_columns = list(dict.fromkeys([*columns, *zero_mass_columns]))
+        table = pd.read_csv(
+            path, sep="\t", usecols=[gene_column, "sample", *read_columns],
+            dtype={gene_column: str, "sample": str, **{name: np.float64 for name in read_columns}},
         )
-        for fold in folds
-    }
-    return load_cv_predictions_proteus_full_from_paths(fold_prediction_paths)
+        values = {name: table[name].to_numpy() for name in columns}
+        if zero_mass_columns:
+            values["ci_q5"] = exact_lower_quantile(values["ci_q5"], *[table[name].to_numpy() for name in _ZERO_MASS_COLUMNS])
+        matrices = _pivot_long(table[gene_column], table["sample"], values, path)
+    else:
+        raise ValueError(f"Unknown long-table reader {reader!r}.")
+
+    if cached is not None:
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        first = matrices[columns[0]]
+        temporary = cached.with_suffix(".tmp.npz")
+        np.savez(
+            temporary, genes=first.index.to_numpy(dtype=str), samples=first.columns.to_numpy(dtype=str),
+            **{name: matrix.to_numpy() for name, matrix in matrices.items()},
+        )
+        temporary.replace(cached)
+    return matrices
 
 
 def load_cv_predictions_proteus_full_from_paths(
@@ -462,10 +494,12 @@ def load_cv_predictions_proteus_full_from_paths(
         if not os.path.exists(path):
             raise FileNotFoundError(f"Missing Proteus CV prediction: {path}")
 
-        df = pd.read_csv(path, sep="\t", index_col=0)
+        header = long_table_columns(path)
+        present = ["prediction_mean", "truth", *[column for column in _OPTIONAL_COLS if column in header]]
+        matrices = read_long_matrices(path, present)
 
-        fold_pred_wide = _long_to_wide(df, "prediction_mean")
-        fold_truth_wide = _long_to_wide(df, "truth")
+        fold_pred_wide = matrices["prediction_mean"]
+        fold_truth_wide = matrices["truth"]
         pred_parts.append(fold_pred_wide)
         truth_parts.append(fold_truth_wide)
 
@@ -476,8 +510,8 @@ def load_cv_predictions_proteus_full_from_paths(
         }
 
         for tsv_col, key in _OPTIONAL_COLS.items():
-            if tsv_col in df.columns:
-                w = _long_to_wide(df, tsv_col)
+            if tsv_col in matrices:
+                w = matrices[tsv_col]
                 optional_parts[key].append(w)
                 fd[key] = w
 
@@ -594,10 +628,11 @@ def load_holdout_predictions_proteus_full(
         "normal_mean": "normal_mean_wide",
         "normal_stdev": "normal_stdev_wide",
     }
-    df = pd.read_csv(path, sep="\t", index_col=0)
-    result: Dict[str, Any] = {"pred_wide": _long_to_wide(df, "prediction_mean")}
+    header = long_table_columns(path)
+    matrices = read_long_matrices(path, ["prediction_mean", *[column for column in _OPTIONAL_COLS if column in header]])
+    result: Dict[str, Any] = {"pred_wide": matrices["prediction_mean"]}
     for tsv_col, key in _OPTIONAL_COLS.items():
-        result[key] = _long_to_wide(df, tsv_col) if tsv_col in df.columns else None
+        result[key] = matrices.get(tsv_col)
     if (
         result.get("p0_wide") is not None
         and result.get("pi_gamma_wide") is not None
@@ -635,66 +670,6 @@ def load_holdout_predictions_proteus_full(
     return result
 
 
-def load_holdout_predictions_proteus(
-    path: str,
-) -> Tuple[pd.DataFrame, Optional[pd.DataFrame], Optional[pd.DataFrame]]:
-    """Load a single Proteus holdout/inference predictions_tumor.tsv.
-
-    Returns (pred_wide, ci_lo_wide, ci_hi_wide).
-    ci_lo/ci_hi are None if columns not present.
-    """
-    df = pd.read_csv(path, sep="\t", index_col=0)
-    pred_wide = _long_to_wide(df, "prediction_mean")
-
-    ci_lo = _long_to_wide(df, "ci_q5") if "ci_q5" in df.columns else None
-    ci_hi = _long_to_wide(df, "ci_q95") if "ci_q95" in df.columns else None
-
-    pred_wide = _restrict_wcdt_wide_by_path(pred_wide, path)
-    ci_lo = _restrict_wcdt_wide_by_path(ci_lo, path)
-    ci_hi = _restrict_wcdt_wide_by_path(ci_hi, path)
-    return pred_wide, ci_lo, ci_hi
-
-
-def load_holdout_predictions_xgboost(path: str) -> pd.DataFrame:
-    """Load a single XGBoost holdout predictions_tumor.tsv → pred_wide."""
-    try:
-        df = pd.read_csv(path, sep="\t", index_col=0)
-    except pd.errors.ParserError:
-        # Some HPC-backed filesystems intermittently fail the C parser on
-        # otherwise valid TSVs; the Python engine is slower but more robust.
-        df = pd.read_csv(path, sep="\t", index_col=0, engine="python")
-    return _restrict_wcdt_wide_by_path(_long_to_wide(df, "prediction"), path)
-
-
-def load_cv_predictions_xgboost(
-    trial_dir: str,
-    folds: Sequence[int] = (1, 2, 3, 4, 5),
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Load XGBoost CV fold predictions and merge.
-
-    XGBoost predictions use column ``prediction`` (no CIs).
-
-    Returns (pred_wide, truth_wide).
-    Both are genes × samples DataFrames.
-    """
-    pred_parts, truth_parts = [], []
-
-    for fold in folds:
-        fold_dir = os.path.join(trial_dir, f"CV-fold_{fold}")
-        path = os.path.join(fold_dir, f"validation-fold_{fold}_predictions_tumor.tsv")
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"Missing XGBoost CV prediction: {path}")
-
-        df = pd.read_csv(path, sep="\t", index_col=0)
-        pred_parts.append(_long_to_wide(df, "prediction"))
-        truth_parts.append(_long_to_wide(df, "truth"))
-
-    pred_wide = _merge_wide_folds(pred_parts)
-    truth_wide = _merge_wide_folds(truth_parts)
-
-    return pred_wide, truth_wide
-
-
 def _merge_wide_folds(parts: List[pd.DataFrame]) -> pd.DataFrame:
     """Merge a list of wide DataFrames (genes × samples) across CV folds.
 
@@ -712,26 +687,6 @@ def _merge_wide_folds(parts: List[pd.DataFrame]) -> pd.DataFrame:
 
 
 # --------------- Vectorised per-gene / per-sample metrics ------------------
-
-
-def _rankdata_columns(arr: np.ndarray) -> np.ndarray:
-    """Rank each column independently (axis=0), average ties.
-
-    arr : (n_rows, n_cols) — each column is ranked independently.
-    Returns same shape with float64 ranks (1-based, ties averaged).
-
-    Uses scipy.stats.rankdata with ``axis=0`` for a fully-vectorised
-    C-level implementation (~100× faster than the previous pure-Python
-    loop on wide arrays like 10 × 19,000).
-
-    NaN values receive the highest ranks (sorted to end), matching the
-    behaviour of the previous argsort-based implementation.
-    """
-    from scipy.stats import rankdata as _scipy_rankdata
-
-    if np.isnan(arr).any():
-        arr = np.where(np.isnan(arr), np.inf, arr)
-    return _scipy_rankdata(arr, axis=0, method='average').astype(np.float64)
 
 
 def gene_level_metrics(
@@ -1001,33 +956,16 @@ def _gvw_rho_from_wide(
     T, P : (n_genes, n_samples) truth and prediction arrays.
     w_gene : (n_genes,) per-gene variance weights.
 
-    For each gene, computes the exact Spearman rho across samples,
-    dropping any NaN observations. Genes with fewer than
-    ``MIN_CORRELATION_N`` valid sample-pairs are excluded entirely.
-    Genes with zero truth variance are excluded. Genes with enough valid
-    pairs and variable truth but zero prediction spread contribute 0.0.
-    The final result is the variance-weighted average of per-gene rho values.
+    Each gene's Spearman rho is taken across its finite sample pairs. Genes
+    with fewer than ``MIN_CORRELATION_N`` pairs or constant truth are
+    excluded; genes with variable truth but a constant prediction contribute
+    0.0. The result is the variance-weighted average of per-gene rho values.
     """
-    from scipy.stats import spearmanr as _spearmanr
-
     n_genes, n_samples = T.shape
     if n_samples < 2 or n_genes < 1:
         return np.nan
 
-    rho_per_gene = np.full(n_genes, np.nan)
-    for g in range(n_genes):
-        valid = np.isfinite(T[g]) & np.isfinite(P[g])
-        if valid.sum() < MIN_CORRELATION_N:
-            continue
-        tv, pv = T[g, valid], P[g, valid]
-        if np.ptp(tv) == 0:
-            continue
-        if np.ptp(pv) == 0:
-            rho_per_gene[g] = 0.0
-            continue
-        rho_per_gene[g] = _spearmanr(tv, pv).statistic
-
-    # Keep only genes with a valid rho and positive variance weight
+    rho_per_gene = gene_spearman(T, P).rho
     usable = np.isfinite(rho_per_gene) & (w_gene > 0)
     if not usable.any():
         return np.nan
@@ -1049,38 +987,27 @@ def _gvw_r_from_wide(
     T, P : (n_genes, n_samples) truth and prediction arrays.
     w_gene : (n_genes,) per-gene variance weights.
 
-    For each gene, computes the exact Pearson r across samples,
-    dropping any NaN observations. Genes with fewer than
-    ``MIN_CORRELATION_N`` valid sample-pairs are excluded entirely.
-    Genes with zero truth variance are excluded. Genes with enough valid
-    pairs and variable truth but zero prediction spread contribute 0.0.
-    The final result is the variance-weighted average of per-gene r values.
+    Each gene's Pearson r is taken across its finite sample pairs. Genes
+    with fewer than ``MIN_CORRELATION_N`` pairs or zero truth variance are
+    excluded; genes with variable truth but no prediction spread contribute
+    0.0. The result is the variance-weighted average of per-gene r values.
     """
     n_genes, n_samples = T.shape
     if n_samples < 2 or n_genes < 1:
         return np.nan
 
-    r_per_gene = np.full(n_genes, np.nan)
-    for g in range(n_genes):
-        valid = np.isfinite(T[g]) & np.isfinite(P[g])
-        n = valid.sum()
-        if n < MIN_CORRELATION_N:
-            continue
-        t = T[g, valid]
-        p = P[g, valid]
-        mean_t = t.mean()
-        mean_p = p.mean()
-        dt = t - mean_t
-        dp = p - mean_p
-        if np.dot(dt, dt) < 1e-12:
-            continue
-        denom = np.sqrt(np.dot(dt, dt) * np.dot(dp, dp))
-        if denom < 1e-12:
-            r_per_gene[g] = 0.0
-            continue
-        r_per_gene[g] = np.dot(dt, dp) / denom
+    valid = np.isfinite(T) & np.isfinite(P)
+    n = valid.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        dt = np.where(valid, T - (np.where(valid, T, 0.0).sum(axis=1) / n)[:, None], 0.0)
+        dp = np.where(valid, P - (np.where(valid, P, 0.0).sum(axis=1) / n)[:, None], 0.0)
+        ss_t = (dt * dt).sum(axis=1)
+        denom = np.sqrt(ss_t * (dp * dp).sum(axis=1))
+        r_per_gene = (dt * dp).sum(axis=1) / denom
+    # The same absolute floors as the per-gene definition: below them a sum of squares is rounding noise.
+    r_per_gene = np.where(denom < 1e-12, 0.0, r_per_gene)
+    r_per_gene = np.where((n < MIN_CORRELATION_N) | (ss_t < 1e-12), np.nan, r_per_gene)
 
-    # Keep only genes with a valid r and positive variance weight
     usable = np.isfinite(r_per_gene) & (w_gene > 0)
     if not usable.any():
         return np.nan
@@ -1123,61 +1050,6 @@ def gvw_r(
     w_gene = np.array([var_map.get(str(ug), 0.0) for ug in unique_genes],
                       dtype=np.float64)
     return _gvw_r_from_wide(T, P, w_gene)
-
-
-def gvw_rho(
-    truth_flat: np.ndarray,
-    pred_flat: np.ndarray,
-    genes_flat: np.ndarray,
-    var_map: Dict[str, float],
-) -> float:
-    """Gene-variance-weighted Spearman rho (flat-array interface).
-
-    Reshapes into (G, S) arrays and delegates to ``_gvw_rho_from_wide``.
-    """
-    mask = np.isfinite(truth_flat) & np.isfinite(pred_flat)
-    t = truth_flat[mask]
-    p = pred_flat[mask]
-    g = genes_flat[mask]
-    if len(t) < MIN_CORRELATION_N:
-        return np.nan
-
-    unique_genes = np.unique(g)
-    n_genes = len(unique_genes)
-    gene_to_idx = {ug: i for i, ug in enumerate(unique_genes)}
-    max_count = max(np.sum(g == ug) for ug in unique_genes)
-    T = np.full((n_genes, max_count), np.nan)
-    P = np.full((n_genes, max_count), np.nan)
-    counters = np.zeros(n_genes, dtype=int)
-    for k in range(len(t)):
-        gi = gene_to_idx[g[k]]
-        T[gi, counters[gi]] = t[k]
-        P[gi, counters[gi]] = p[k]
-        counters[gi] += 1
-    w_gene = np.array([var_map.get(str(ug), 0.0) for ug in unique_genes],
-                      dtype=np.float64)
-    return _gvw_rho_from_wide(T, P, w_gene)
-
-
-def _flatten_wide_pair(
-    truth_wide: pd.DataFrame,
-    pred_wide: pd.DataFrame,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Flatten two wide DataFrames into aligned 1-D arrays + gene labels.
-
-    Returns (truth_flat, pred_flat, genes_flat).
-    """
-    common_genes = truth_wide.index.intersection(pred_wide.index)
-    common_samples = truth_wide.columns.intersection(pred_wide.columns)
-    tw = truth_wide.loc[common_genes, common_samples]
-    pw = pred_wide.loc[common_genes, common_samples]
-
-    n_genes = len(common_genes)
-    n_samples = len(common_samples)
-    genes_flat = np.repeat(np.array(common_genes, dtype=object), n_samples)
-    truth_flat = tw.values.flatten().astype(np.float64)
-    pred_flat = pw.values.flatten().astype(np.float64)
-    return truth_flat, pred_flat, genes_flat
 
 
 # --------------- Variance-group breakdown ----------------------------------
@@ -1353,10 +1225,6 @@ def format_pval(pval: float) -> str:
 # Utility
 # ---------------------------------------------------------------------------
 
-def _default_workers() -> int:
-    """Return a sensible default worker count."""
-    return max(1, os.cpu_count() or 1)
-
 
 def ensure_dir(path: str) -> str:
     """Create directory if it doesn't exist. Returns path."""
@@ -1424,6 +1292,7 @@ def load_pdx_truth_for_phs(samples: Sequence[str]) -> pd.DataFrame:
 def load_holdout_predictions_epicseq(
     path: str,
     score_cols: Sequence[str],
+    cache_dir: Optional[Path] = None,
 ) -> Dict[str, pd.DataFrame]:
     """Load EPIC-Seq long-format TSV and pivot each score to wide (genes x samples).
 
@@ -1437,21 +1306,12 @@ def load_holdout_predictions_epicseq(
 
     Returns dict mapping score_col -> wide DataFrame.
     """
-    df = pd.read_csv(path, sep="\t")
+    result = read_long_matrices(path, list(score_cols), reader="epic", cache_dir=cache_dir)
+    # NDR is inversely correlated with expression: flip its sign.
     for col in score_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-        df[col] = df[col].replace([np.inf, -np.inf], np.nan)
-
-    # NDR is inversely correlated with expression — flip sign at the outset
-    _NDR_COLS = {"NDR_relative_2k"}
-    for col in score_cols:
-        if col in _NDR_COLS:
-            df[col] = -df[col]
-
-    grouped = df.groupby(["gene", "Sample"])[list(score_cols)].mean().reset_index()
-    result: Dict[str, pd.DataFrame] = {}
-    for col in score_cols:
-        result[col] = grouped.pivot(index="gene", columns="Sample", values=col)
+        if col == "NDR_relative_2k":
+            result[col] = -result[col]
+        result[col].columns.name = "Sample"
     return result
 
 
@@ -1846,253 +1706,10 @@ _PC_PDX_CV = [
 _PC_PDX_HO = ["LuCaP_136", "LuCaP_167", "LuCaP_176CR", "LuCaP_92", "LuCaP_93"]
 PC_PDX_STUDY = sorted(_PC_PDX_CV + _PC_PDX_HO)
 
-# The 25 SCLC-PDX samples in the study: 20 CV/development + 5 holdout
-_SCLC_PDX_CV = [
-    "SCLC152", "LU86", "DIVE_CDX30P", "FHSC14",                    # F1
-    "MSK_LX631", "MSK_LX1042", "DIVE_CDX25", "LX110",             # F2
-    "MSK_LX640", "DIVE_CDX29", "FHSC36", "FHSC47",                # F3
-    "MSK_LX1322", "LU100", "FHSC46", "LX48",                      # F4
-    "H211", "LX33B", "SCLC150", "FHSC04",                         # F5
-]
-_SCLC_PDX_HO = ["DIVE_CDX17", "H526", "MSK_LX465", "NCI109B", "SCLC151"]
-SCLC_PDX_STUDY = sorted(_SCLC_PDX_CV + _SCLC_PDX_HO)
-
-# Holdout sets for easy look-up
-PDX_HOLDOUT_SAMPLES = set(_PC_PDX_HO + _SCLC_PDX_HO)
-
-
-def build_study_truth_pool() -> pd.DataFrame:
-    """Build the canonical truth pool restricted to the 25+25 study PDX
-    tumor samples (no healthy donors).
-
-    Returns a wide DataFrame (genes × samples) used as the single source of
-    gene-variance weights throughout the analysis pipeline.
-    """
-    parts = []
-    for cohort, study_set in (("PC-PDX", PC_PDX_STUDY), ("SCLC-PDX", SCLC_PDX_STUDY)):
-        path = PROJECT_ROOT / "labels" / f"{cohort}_Log2CPMplus1.tsv"
-        if not path.exists():
-            continue
-        t = load_truth(cohort)
-        keep = [s for s in study_set if s in t.columns]
-        parts.append(t[keep])
-    if not parts:
-        raise FileNotFoundError("No study truth labels found")
-    combined = pd.concat(parts, axis=1)
-    combined = combined.loc[:, ~combined.columns.duplicated()]
-    return combined
-
-
-def build_study_var_map() -> Dict[str, float]:
-    """Gene variance from the 25+25 study PDX tumor truth pool."""
-    return compute_gene_variance(build_study_truth_pool())
-
-
-def _build_tds_training_truth_by_source() -> Dict[str, pd.DataFrame]:
-    """Return the direct truth matrices for the four TDS training sources."""
-    truth_by_source: Dict[str, pd.DataFrame] = {}
-    for cohort in ("CRPC-RA", "SCLC", "PC-PDX", "SCLC-PDX"):
-        truth_wide = load_truth(cohort)
-        if cohort == "PC-PDX":
-            keep = [sample for sample in PC_PDX_STUDY if sample in truth_wide.columns]
-            truth_wide = truth_wide.loc[:, keep]
-        elif cohort == "SCLC-PDX":
-            keep = [sample for sample in SCLC_PDX_STUDY if sample in truth_wide.columns]
-            truth_wide = truth_wide.loc[:, keep]
-        truth_by_source[cohort] = truth_wide
-    return truth_by_source
-
-
-def _compute_truth_dispersion_table(truth_wide: pd.DataFrame) -> pd.DataFrame:
-    """Compute direct per-gene dispersion statistics from a truth matrix."""
-    numeric_truth = truth_wide.apply(pd.to_numeric, errors="coerce")
-    q1 = numeric_truth.quantile(0.25, axis=1)
-    q3 = numeric_truth.quantile(0.75, axis=1)
-    return pd.DataFrame(
-        {
-            "stdev": numeric_truth.std(axis=1, ddof=1),
-            "variance": numeric_truth.var(axis=1, ddof=1),
-            "range": numeric_truth.max(axis=1) - numeric_truth.min(axis=1),
-            "mid_quartile_range": q3 - q1,
-        }
-    )
-
-
-def export_tds_training_truth_dispersion_table(
-    out_path: Optional[Union[str, Path]] = None,
-) -> pd.DataFrame:
-    """Export direct truth-data dispersion stats for the TDS training pool.
-
-    The aggregate `training` columns combine all truth samples from CRPC-RA,
-    SCLC, PC-PDX, and SCLC-PDX. The PDX cohorts are restricted to the
-    canonical study sample lists so the export stays aligned with the training
-    sources used throughout the analysis pipeline.
-
-    Args:
-        out_path: Optional output TSV path. Defaults to
-            ``analysis/results/tds_training_truth_dispersion.tsv``.
-
-    Returns:
-        DataFrame with one row per gene and per-group columns for
-        standard deviation, variance, range, and mid-quartile range.
-    """
-    truth_by_source = _build_tds_training_truth_by_source()
-    training_truth = pd.concat(
-        [truth_by_source[cohort] for cohort in ("CRPC-RA", "SCLC", "PC-PDX", "SCLC-PDX")],
-        axis=1,
-    )
-    training_truth = training_truth.loc[:, ~training_truth.columns.duplicated()]
-
-    groups: Dict[str, pd.DataFrame] = {
-        "training": training_truth,
-        "CRPC-RA": truth_by_source["CRPC-RA"],
-        "SCLC": truth_by_source["SCLC"],
-        "PC-PDX": truth_by_source["PC-PDX"],
-        "SCLC-PDX": truth_by_source["SCLC-PDX"],
-    }
-
-    table = pd.DataFrame(index=training_truth.index.sort_values())
-    for group_name, truth_wide in groups.items():
-        prefix = group_name.lower().replace("-", "_")
-        group_table = _compute_truth_dispersion_table(truth_wide).add_prefix(f"{prefix}_")
-        table = table.join(group_table, how="left")
-
-    table.index.name = "gene"
-    table = table.reset_index()
-
-    if out_path is None:
-        out_path = PROJECT_ROOT / "analysis" / "results" / "tds_training_truth_dispersion.tsv"
-    out_path = Path(out_path)
-    ensure_dir(str(out_path.parent))
-    table.to_csv(out_path, sep="\t", index=False)
-
-    return table
-
-
-def export_tds_training_variance_table(
-    out_path: Optional[Union[str, Path]] = None,
-) -> pd.DataFrame:
-    """Export the exact TDS tumor-expression variance table used in training.
-
-    This follows the full-train TDS recipe in
-    ``config/experiments/tds_final-training.yaml``:
-    non-PHT TDS samples are collected from the splits TSV, tumor-expression
-    variance is computed from ``flat/tumor_exp``, and the loss weights are the
-    same variances clipped to ``[0.1, 10.0]``.
-
-    Args:
-        out_path: Optional output TSV path. Defaults to
-            ``analysis/results/tds_training_gene_variance.tsv``.
-
-    Returns:
-        DataFrame with columns ``gene``, ``variance_raw``, and
-        ``variance_clipped``.
-    """
-    from config.experiment_spec import load_experiment_spec
-    from proteus_utils.data_helpers import collect_zarr_paths
-    from proteus_utils.proteus_utils import _compute_gene_variances
-
-    spec = load_experiment_spec(str(PROJECT_ROOT / "config" / "experiments" / "tds_final-training.yaml"))
-    training_set_tsv = PROJECT_ROOT / spec.data.training_set
-    zarr_base = spec.data.zarr_base
-
-    zarr_paths = collect_zarr_paths(
-        str(training_set_tsv),
-        zarr_base,
-        exclude_cohorts={"PHT"},
-    )
-    if not zarr_paths:
-        raise FileNotFoundError(
-            "No TDS training zarr stores were found for variance export under "
-            f"{zarr_base} using {training_set_tsv}"
-        )
-
-    raw_variance, clipped_variance = _compute_gene_variances(
-        zarr_paths,
-        label_key="flat/tumor_exp",
-        clip_min=0.1,
-        clip_max=10.0,
-    )
-    genes = sorted(raw_variance)
-    table = pd.DataFrame(
-        {
-            "gene": genes,
-            "variance_raw": [raw_variance[g] for g in genes],
-            "variance_clipped": [clipped_variance[g] for g in genes],
-        }
-    )
-
-    if out_path is None:
-        out_path = PROJECT_ROOT / "analysis" / "results" / "tds_training_gene_variance.tsv"
-    out_path = Path(out_path)
-    ensure_dir(str(out_path.parent))
-    table.to_csv(out_path, sep="\t", index=False)
-
-    return table
-
 
 # ---------------------------------------------------------------------------
 # Interval coverage evaluation
 # ---------------------------------------------------------------------------
-
-def empirical_coverage(
-    truth_flat: np.ndarray,
-    ci_lo_flat: np.ndarray,
-    ci_hi_flat: np.ndarray,
-) -> float:
-    """Fraction of truth values inside [ci_lo, ci_hi]."""
-    mask = np.isfinite(truth_flat) & np.isfinite(ci_lo_flat) & np.isfinite(ci_hi_flat)
-    y, lo, hi = truth_flat[mask], ci_lo_flat[mask], ci_hi_flat[mask]
-    if len(y) == 0:
-        return np.nan
-    return float(((y >= lo) & (y <= hi)).sum() / len(y))
-
-
-def compute_coverage_curve(
-    truth_flat: np.ndarray,
-    ci_lo_flat: np.ndarray,
-    ci_hi_flat: np.ndarray,
-    pred_flat: np.ndarray,
-    nominal_levels: Sequence[float] = (0.50, 0.60, 0.70, 0.80, 0.90),
-    interval_nominal: float = 0.90,
-) -> Dict[str, List[float]]:
-    """Compute empirical coverage at multiple nominal levels.
-
-    Assumes ``ci_lo`` and ``ci_hi`` correspond to a directly modelled
-    interval with nominal coverage ``interval_nominal``. Narrower bands are
-    interpolated by shrinking the interval symmetrically around the
-    prediction mean as a diagnostic only.
-
-    Returns dict with keys 'nominal' and 'empirical'.
-    """
-    if not 0.0 < interval_nominal <= 1.0:
-        raise ValueError(
-            f"interval_nominal must lie in (0, 1], got {interval_nominal!r}"
-        )
-    if any(level > interval_nominal for level in nominal_levels):
-        raise ValueError(
-            "nominal_levels cannot exceed interval_nominal for a single "
-            "directly modelled interval"
-        )
-
-    mask = (np.isfinite(truth_flat) & np.isfinite(ci_lo_flat)
-            & np.isfinite(ci_hi_flat) & np.isfinite(pred_flat))
-    y = truth_flat[mask]
-    lo = ci_lo_flat[mask]
-    hi = ci_hi_flat[mask]
-    mu = pred_flat[mask]
-    if len(y) < 10:
-        return {"nominal": list(nominal_levels),
-                "empirical": [np.nan] * len(nominal_levels)}
-
-    empiricals = []
-    for level in nominal_levels:
-        scale = level / interval_nominal
-        adj_lo = mu - scale * (mu - lo)
-        adj_hi = mu + scale * (hi - mu)
-        coverage = float(((y >= adj_lo) & (y <= adj_hi)).sum() / len(y))
-        empiricals.append(coverage)
-    return {"nominal": list(nominal_levels), "empirical": empiricals}
 
 
 # ---------------------------------------------------------------------------
@@ -2100,272 +1717,6 @@ def compute_coverage_curve(
 # ---------------------------------------------------------------------------
 
 _ONOFF_THRESHOLD_DEFAULT = 2.0  # log2(CPM+1) on/off boundary
-
-
-def compute_risk_coverage_data(
-    truth_flat: np.ndarray,
-    pred_flat: np.ndarray,
-    ci_lo_flat: Optional[np.ndarray] = None,
-    ci_hi_flat: Optional[np.ndarray] = None,
-    p0_flat: Optional[np.ndarray] = None,
-    pi_gamma_flat: Optional[np.ndarray] = None,
-    pi_normal_flat: Optional[np.ndarray] = None,
-    gamma_beta_flat: Optional[np.ndarray] = None,
-    normal_mean_flat: Optional[np.ndarray] = None,
-    normal_stdev_flat: Optional[np.ndarray] = None,
-    threshold: float = _ONOFF_THRESHOLD_DEFAULT,
-    n_steps: int = 200,
-) -> Dict[str, np.ndarray]:
-    """Compute coverage-vs-PPV and coverage-vs-FPR as confidence varies.
-
-    For Proteus MDN outputs, confidence is computed from the full predictive
-    distribution: first derive ``P(Y >= threshold)`` from the hurdle-gamma-
-    normal mixture, then rank observations by posterior confidence
-    ``max(P_on, 1 - P_on)``.  At each retention level the retained subset is
-    evaluated for PPV and FPR of the binary on/off call implied by
-    ``P_on >= 0.5``.
-
-    If full MDN parameters are unavailable but CIs are present, this falls
-    back to the legacy CI-width ranking.  Models without either uncertainty
-    representation return a single point at 100% coverage.
-
-    For models without CIs, returns a single (coverage=1.0) point.
-
-    Returns
-    -------
-    dict with keys ``coverage``, ``ppv``, ``fpr``, ``ppv_auc``,
-    ``fpr_auc``.
-    """
-    valid = np.isfinite(truth_flat) & np.isfinite(pred_flat)
-    if ci_lo_flat is not None and ci_hi_flat is not None:
-        valid &= np.isfinite(ci_lo_flat) & np.isfinite(ci_hi_flat)
-    has_mdn = all(
-        arr is not None
-        for arr in (
-            p0_flat,
-            pi_gamma_flat,
-            pi_normal_flat,
-            gamma_beta_flat,
-            normal_mean_flat,
-            normal_stdev_flat,
-        )
-    )
-    if has_mdn:
-        valid &= (
-            np.isfinite(p0_flat)
-            & np.isfinite(pi_gamma_flat)
-            & np.isfinite(pi_normal_flat)
-            & np.isfinite(gamma_beta_flat)
-            & np.isfinite(normal_mean_flat)
-            & np.isfinite(normal_stdev_flat)
-        )
-    t = truth_flat[valid]
-    p = pred_flat[valid]
-
-    def _build_curve(
-        coverage_vals: np.ndarray,
-        ppv_vals: np.ndarray,
-        fpr_vals: np.ndarray,
-    ) -> Dict[str, np.ndarray]:
-        order = np.argsort(coverage_vals)
-        coverage_sorted = coverage_vals[order]
-        ppv_sorted = ppv_vals[order]
-        fpr_sorted = fpr_vals[order]
-        if len(coverage_sorted) > 1:
-            ppv_auc = float(np.trapezoid(ppv_sorted, coverage_sorted))
-            fpr_auc = float(np.trapezoid(fpr_sorted, coverage_sorted))
-        else:
-            ppv_auc = float("nan")
-            fpr_auc = float("nan")
-        return {
-            "coverage": coverage_sorted,
-            "ppv": ppv_sorted,
-            "fpr": fpr_sorted,
-            "ppv_auc": ppv_auc,
-            "fpr_auc": fpr_auc,
-        }
-
-    y_true = (t >= threshold).astype(int)
-
-    if has_mdn:
-        p_on = _mdn_on_probability(
-            p0_flat[valid],
-            pi_gamma_flat[valid],
-            pi_normal_flat[valid],
-            gamma_beta_flat[valid],
-            normal_mean_flat[valid],
-            normal_stdev_flat[valid],
-            threshold,
-        )
-        confidence = np.maximum(p_on, 1.0 - p_on)
-        if len(confidence) < 10:
-            pred_hard = (p_on >= 0.5).astype(np.float64)
-            ppv, fpr = _ppv_fpr(y_true, pred_hard, threshold=0.5)
-            return _build_curve(
-                np.array([1.0]),
-                np.array([ppv]),
-                np.array([fpr]),
-            )
-
-        order = np.argsort(-confidence, kind="mergesort")
-        y_true = y_true[order]
-        p_on = p_on[order]
-
-        min_count = min(10, len(y_true))
-        retained_counts = np.unique(
-            np.linspace(min_count, len(y_true), n_steps).round().astype(int)
-        )
-
-        coverages, ppvs, fprs = [], [], []
-        n_total = len(y_true)
-        for retained in retained_counts:
-            if retained < 10:
-                continue
-            ppv, fpr_val = _ppv_fpr(
-                y_true[:retained],
-                p_on[:retained],
-                threshold=0.5,
-            )
-            coverages.append(retained / n_total)
-            ppvs.append(ppv)
-            fprs.append(fpr_val)
-
-        return _build_curve(
-            np.asarray(coverages, dtype=np.float64),
-            np.asarray(ppvs, dtype=np.float64),
-            np.asarray(fprs, dtype=np.float64),
-        )
-
-    # No CI → single point at full coverage
-    if ci_lo_flat is None or ci_hi_flat is None:
-        ppv, fpr = _ppv_fpr(y_true, p, threshold)
-        return _build_curve(
-            np.array([1.0]),
-            np.array([ppv]),
-            np.array([fpr]),
-        )
-
-    lo = ci_lo_flat[valid]
-    hi = ci_hi_flat[valid]
-    widths = hi - lo
-
-    if len(widths) < 10:
-        ppv, fpr = _ppv_fpr(y_true, p, threshold)
-        return _build_curve(
-            np.array([1.0]),
-            np.array([ppv]),
-            np.array([fpr]),
-        )
-
-    order = np.argsort(widths, kind="mergesort")
-    y_true = y_true[order]
-    p = p[order]
-
-    min_count = min(10, len(y_true))
-    retained_counts = np.unique(
-        np.linspace(min_count, len(y_true), n_steps).round().astype(int)
-    )
-
-    coverages, ppvs, fprs = [], [], []
-    n_total = len(y_true)
-    for retained in retained_counts:
-        if retained < 10:
-            continue
-        ppv, fpr_val = _ppv_fpr(y_true[:retained], p[:retained], threshold)
-        coverages.append(retained / n_total)
-        ppvs.append(ppv)
-        fprs.append(fpr_val)
-
-    return _build_curve(
-        np.asarray(coverages, dtype=np.float64),
-        np.asarray(ppvs, dtype=np.float64),
-        np.asarray(fprs, dtype=np.float64),
-    )
-
-
-def compute_active_confidence_curve(
-    truth_flat: np.ndarray,
-    active_confidence_flat: np.ndarray,
-    *,
-    threshold: float = _ONOFF_THRESHOLD_DEFAULT,
-    target_ppv: float = 0.90,
-) -> Dict[str, Any]:
-    """Sweep active-confidence thresholds for ON calling against truth.
-
-    ``active_confidence_flat`` is interpreted as ``P(Y >= threshold)``.
-    The selected threshold is the lowest posterior-on threshold whose
-    retained ON calls achieve ``PPV >= target_ppv``. If no threshold meets
-    the target, the threshold with the highest achievable PPV is selected,
-    breaking ties toward lower thresholds to preserve coverage.
-    """
-    valid = np.isfinite(truth_flat) & np.isfinite(active_confidence_flat)
-    t = truth_flat[valid]
-    p_on = np.clip(active_confidence_flat[valid].astype(np.float64), 0.0, 1.0)
-    n_total = len(t)
-    if n_total == 0:
-        return {
-            "threshold": np.array([], dtype=np.float64),
-            "coverage": np.array([], dtype=np.float64),
-            "ppv": np.array([], dtype=np.float64),
-            "fdr": np.array([], dtype=np.float64),
-            "n_predicted_on": np.array([], dtype=np.int64),
-            "selected_threshold": float("nan"),
-            "selected_coverage": float("nan"),
-            "selected_ppv": float("nan"),
-            "selected_fdr": float("nan"),
-            "selected_n_predicted_on": 0,
-            "target_ppv": float(target_ppv),
-            "target_met": False,
-            "n_total": 0,
-            "n_true_on": 0,
-        }
-
-    y_true = (t >= threshold).astype(np.int64)
-    order = np.argsort(-p_on, kind="mergesort")
-    p_sorted = p_on[order]
-    y_sorted = y_true[order]
-
-    tp_cum = np.cumsum(y_sorted == 1)
-    fp_cum = np.cumsum(y_sorted == 0)
-    last_idx = np.flatnonzero(np.r_[p_sorted[1:] != p_sorted[:-1], True])
-    thresholds = p_sorted[last_idx]
-    tp = tp_cum[last_idx].astype(np.float64)
-    fp = fp_cum[last_idx].astype(np.float64)
-    n_predicted_on = (tp + fp).astype(np.int64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ppv = np.divide(tp, n_predicted_on, out=np.full_like(tp, np.nan), where=n_predicted_on > 0)
-    fdr = 1.0 - ppv
-    coverage = n_predicted_on.astype(np.float64) / float(n_total)
-
-    meets_target = np.isfinite(ppv) & (ppv >= float(target_ppv)) & (n_predicted_on > 0)
-    if meets_target.any():
-        selected_idx = int(np.flatnonzero(meets_target)[-1])
-        target_met = True
-    else:
-        valid_ppv = np.isfinite(ppv) & (n_predicted_on > 0)
-        if valid_ppv.any():
-            best_ppv = float(np.nanmax(ppv[valid_ppv]))
-            selected_idx = int(np.flatnonzero(valid_ppv & np.isclose(ppv, best_ppv))[-1])
-        else:
-            selected_idx = 0
-        target_met = False
-
-    return {
-        "threshold": thresholds.astype(np.float64),
-        "coverage": coverage.astype(np.float64),
-        "ppv": ppv.astype(np.float64),
-        "fdr": fdr.astype(np.float64),
-        "n_predicted_on": n_predicted_on,
-        "selected_threshold": float(thresholds[selected_idx]),
-        "selected_coverage": float(coverage[selected_idx]),
-        "selected_ppv": float(ppv[selected_idx]),
-        "selected_fdr": float(fdr[selected_idx]),
-        "selected_n_predicted_on": int(n_predicted_on[selected_idx]),
-        "target_ppv": float(target_ppv),
-        "target_met": bool(target_met),
-        "n_total": int(n_total),
-        "n_true_on": int(y_true.sum()),
-    }
 
 
 def compute_activity_odds_ratio_on_curve(
@@ -2524,249 +1875,66 @@ def compute_activity_odds_ratio_off_curve(
     }
 
 
-def _ppv_fpr(
-    y_true: np.ndarray,
-    pred: np.ndarray,
-    threshold: float,
-) -> Tuple[float, float]:
-    """Compute PPV and FPR for a binary on/off call."""
-    y_pred = (pred >= threshold).astype(int)
-    tp = int(((y_pred == 1) & (y_true == 1)).sum())
-    fp = int(((y_pred == 1) & (y_true == 0)).sum())
-    fn = int(((y_pred == 0) & (y_true == 1)).sum())
-    tn = int(((y_pred == 0) & (y_true == 0)).sum())
-    ppv = tp / max(tp + fp, 1)
-    fpr = fp / max(fp + tn, 1)
-    return ppv, fpr
-
-
 # ---------------------------------------------------------------------------
 # On/off confusion summary (3-way: ON / OFF / INDETERMINATE)
 # ---------------------------------------------------------------------------
 
+def _rate(numerator: int, denominator: int) -> float:
+    """Proportion that is undefined (NaN), not zero, when its denominator is empty."""
+    return numerator / denominator if denominator > 0 else float("nan")
+
+
 def compute_onoff_confusion(
     truth_flat: np.ndarray,
     pred_flat: np.ndarray,
-    ci_lo_flat: Optional[np.ndarray] = None,
-    ci_hi_flat: Optional[np.ndarray] = None,
     activity_odds_ratio_flat: Optional[np.ndarray] = None,
     lower_threshold: Optional[float] = None,
     upper_threshold: Optional[float] = None,
-    active_confidence_flat: Optional[np.ndarray] = None,
-    active_threshold: float = 0.5,
     threshold: float = _ONOFF_THRESHOLD_DEFAULT,
+    prediction_threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Compute 3-way on/off/indeterminate confusion summary.
+    """On/off confusion of a prediction against truth, with optional abstention.
 
-    Classification rules (using the on/off threshold, default 2.0):
+    Truth is ON at or above ``threshold``. Without an activity odds ratio
+    every pair is called: ON where the prediction reaches ``threshold``, or
+    ``prediction_threshold`` for a score that is not on the scale of the
+    truth. With an activity odds ratio and its two thresholds, a pair is
+    called ON above ``upper_threshold``, OFF below ``lower_threshold`` and is
+    indeterminate between them.
 
-    * **Models without CIs** — every gene-sample pair is called ON
-      (pred >= threshold) or OFF (pred < threshold).  No indeterminate.
-                * **Models with activity odds ratio thresholds** — a pair is
-                    INDETERMINATE when ``lower_threshold <= AOR <= upper_threshold``.
-                    Confident ON requires ``AOR > upper_threshold``; confident OFF
-                    requires ``AOR < lower_threshold``.
-        * **Models with active-confidence** — a pair is INDETERMINATE when
-            ``1 - active_threshold < P_on < active_threshold``. Confident ON
-            requires ``P_on >= active_threshold``; confident OFF requires
-            ``P_on <= 1 - active_threshold``.
-        * **Models with 90% CIs but no active-confidence** — falls back to the
-            legacy CI-straddle rule.
-
-    Returns a dict with:
-        n_total, n_on, n_off, n_indet,
-        tp, fp, tn, fn  (on the confident subset only),
-        accuracy, ppv, npv, fpr, fnr, coverage (fraction not indet).
+    Returns counts (``n_total``, ``n_truth_on``, ``n_truth_off``, ``n_on``,
+    ``n_off``, ``n_indet``, ``tp``, ``fp``, ``tn``, ``fn``) and, over the
+    called pairs, ``accuracy``, ``ppv``, ``npv``, ``fpr``, ``fnr`` and
+    ``sensitivity`` (undefined with an empty denominator), with ``coverage``
+    the called fraction. Only ``n_total`` (0) is returned when no pair is finite.
     """
+    gated = (
+        activity_odds_ratio_flat is not None and lower_threshold is not None and upper_threshold is not None
+        and np.isfinite(lower_threshold) and np.isfinite(upper_threshold)
+    )
     valid = np.isfinite(truth_flat) & np.isfinite(pred_flat)
     if activity_odds_ratio_flat is not None:
         valid &= np.isfinite(activity_odds_ratio_flat)
-    if active_confidence_flat is not None:
-        valid &= np.isfinite(active_confidence_flat)
-    if ci_lo_flat is not None and ci_hi_flat is not None:
-        valid &= np.isfinite(ci_lo_flat) & np.isfinite(ci_hi_flat)
-    t = truth_flat[valid]
-    p = pred_flat[valid]
-    n_total = len(t)
+    n_total = int(valid.sum())
     if n_total == 0:
         return {"n_total": 0}
-
-    truth_on = t >= threshold
-    n_truth_on = int(truth_on.sum())
-    n_truth_off = int((~truth_on).sum())
-
-    if (
-        activity_odds_ratio_flat is not None
-        and lower_threshold is not None
-        and upper_threshold is not None
-        and np.isfinite(lower_threshold)
-        and np.isfinite(upper_threshold)
-    ):
-        aor = activity_odds_ratio_flat[valid].astype(np.float64)
-        conf_on = aor > float(upper_threshold)
-        conf_off = aor < float(lower_threshold)
-        indet = ~(conf_on | conf_off)
-
-        n_indet = int(indet.sum())
-        n_on = int(conf_on.sum())
-        n_off = int(conf_off.sum())
-
-        confident = ~indet
-        n_conf = int(confident.sum())
-        if n_conf == 0:
-            return {
-                "n_total": n_total,
-                "n_truth_on": n_truth_on,
-                "n_truth_off": n_truth_off,
-                "n_on": n_on, "n_off": n_off, "n_indet": n_indet,
-                "tp": 0, "fp": 0, "tn": 0, "fn": 0,
-                "accuracy": float("nan"), "ppv": float("nan"),
-                "npv": float("nan"), "fpr": float("nan"), "fnr": float("nan"),
-                "sensitivity": float("nan"),
-                "coverage": 0.0,
-            }
-
-        pred_on_conf = conf_on[confident]
-        truth_on_conf = truth_on[confident]
-        tp = int((pred_on_conf & truth_on_conf).sum())
-        fp = int((pred_on_conf & (~truth_on_conf)).sum())
-        fn = int(((~pred_on_conf) & truth_on_conf).sum())
-        tn = int(((~pred_on_conf) & (~truth_on_conf)).sum())
-        return {
-            "n_total": n_total,
-            "n_truth_on": n_truth_on,
-            "n_truth_off": n_truth_off,
-            "n_on": n_on, "n_off": n_off, "n_indet": n_indet,
-            "tp": tp, "fp": fp, "tn": tn, "fn": fn,
-            "accuracy": (tp + tn) / max(n_conf, 1),
-            "ppv": tp / max(tp + fp, 1),
-            "npv": tn / max(tn + fn, 1),
-            "fpr": fp / max(fp + tn, 1),
-            "fnr": fn / max(fn + tp, 1),
-            "sensitivity": tp / max(tp + fn, 1),
-            "coverage": n_conf / max(n_total, 1),
-        }
-
-    if active_confidence_flat is not None:
-        p_on = np.clip(active_confidence_flat[valid].astype(np.float64), 0.0, 1.0)
-        confidence_threshold = float(np.clip(active_threshold, 0.5, 1.0))
-        conf_on = p_on >= confidence_threshold
-        conf_off = p_on <= (1.0 - confidence_threshold)
-        indet = ~(conf_on | conf_off)
-
-        n_indet = int(indet.sum())
-        n_on = int(conf_on.sum())
-        n_off = int(conf_off.sum())
-
-        confident = ~indet
-        n_conf = int(confident.sum())
-        if n_conf == 0:
-            return {
-                "n_total": n_total,
-                "n_truth_on": n_truth_on,
-                "n_truth_off": n_truth_off,
-                "n_on": n_on, "n_off": n_off, "n_indet": n_indet,
-                "tp": 0, "fp": 0, "tn": 0, "fn": 0,
-                "accuracy": float("nan"), "ppv": float("nan"),
-                "npv": float("nan"), "fpr": float("nan"), "fnr": float("nan"),
-                "sensitivity": float("nan"),
-                "coverage": 0.0,
-            }
-
-        pred_on_conf = conf_on[confident]
-        truth_on_conf = truth_on[confident]
-        tp = int((pred_on_conf & truth_on_conf).sum())
-        fp = int((pred_on_conf & (~truth_on_conf)).sum())
-        fn = int(((~pred_on_conf) & truth_on_conf).sum())
-        tn = int(((~pred_on_conf) & (~truth_on_conf)).sum())
-        return {
-            "n_total": n_total,
-            "n_truth_on": n_truth_on,
-            "n_truth_off": n_truth_off,
-            "n_on": n_on, "n_off": n_off, "n_indet": n_indet,
-            "tp": tp, "fp": fp, "tn": tn, "fn": fn,
-            "accuracy": (tp + tn) / max(n_conf, 1),
-            "ppv": tp / max(tp + fp, 1),
-            "npv": tn / max(tn + fn, 1),
-            "fpr": fp / max(fp + tn, 1),
-            "fnr": fn / max(fn + tp, 1),
-            "sensitivity": tp / max(tp + fn, 1),
-            "coverage": n_conf / max(n_total, 1),
-        }
-
-    if ci_lo_flat is None or ci_hi_flat is None:
-        # No CIs: binary ON/OFF
-        pred_on = p >= threshold
-        tp = int(((pred_on) & (truth_on)).sum())
-        fp = int(((pred_on) & (~truth_on)).sum())
-        fn = int(((~pred_on) & (truth_on)).sum())
-        tn = int(((~pred_on) & (~truth_on)).sum())
-        return {
-            "n_total": n_total,
-            "n_truth_on": n_truth_on,
-            "n_truth_off": n_truth_off,
-            "n_on": int(pred_on.sum()),
-            "n_off": int((~pred_on).sum()),
-            "n_indet": 0,
-            "tp": tp, "fp": fp, "tn": tn, "fn": fn,
-            "accuracy": (tp + tn) / max(n_total, 1),
-            "ppv": tp / max(tp + fp, 1),
-            "npv": tn / max(tn + fn, 1),
-            "fpr": fp / max(fp + tn, 1),
-            "fnr": fn / max(fn + tp, 1),
-            "sensitivity": tp / max(tp + fn, 1),
-            "coverage": 1.0,
-        }
-
-    lo = ci_lo_flat[valid]
-    hi = ci_hi_flat[valid]
-
-    # 3-way classification
-    indet = (lo < threshold) & (hi > threshold)
-    conf_on = lo >= threshold
-    conf_off = hi < threshold
-
-    n_indet = int(indet.sum())
-    n_on = int(conf_on.sum())
-    n_off = int(conf_off.sum())
-
-    # Metrics on confident subset only
-    confident = ~indet
-    n_conf = int(confident.sum())
-    if n_conf == 0:
-        return {
-            "n_total": n_total,
-            "n_truth_on": n_truth_on,
-            "n_truth_off": n_truth_off,
-            "n_on": n_on, "n_off": n_off, "n_indet": n_indet,
-            "tp": 0, "fp": 0, "tn": 0, "fn": 0,
-            "accuracy": float("nan"), "ppv": float("nan"),
-            "npv": float("nan"), "fpr": float("nan"), "fnr": float("nan"),
-            "sensitivity": float("nan"),
-            "coverage": 0.0,
-        }
-
-    # Among confident pairs, the call is ON if ci_lo >= threshold, OFF if ci_hi < threshold
-    pred_on_conf = conf_on[confident]
-    truth_on_conf = truth_on[confident]
-    tp = int(((pred_on_conf) & (truth_on_conf)).sum())
-    fp = int(((pred_on_conf) & (~truth_on_conf)).sum())
-    fn = int(((~pred_on_conf) & (truth_on_conf)).sum())
-    tn = int(((~pred_on_conf) & (~truth_on_conf)).sum())
-
+    truth_on = truth_flat[valid] >= threshold
+    if gated:
+        odds = activity_odds_ratio_flat[valid].astype(np.float64)
+        call_on, call_off = odds > float(upper_threshold), odds < float(lower_threshold)
+    else:
+        call_on = pred_flat[valid] >= (threshold if prediction_threshold is None else prediction_threshold)
+        call_off = ~call_on
+    tp, fp = int((call_on & truth_on).sum()), int((call_on & ~truth_on).sum())
+    tn, fn = int((call_off & ~truth_on).sum()), int((call_off & truth_on).sum())
+    n_called = tp + fp + tn + fn
     return {
-        "n_total": n_total,
-        "n_truth_on": n_truth_on,
-        "n_truth_off": n_truth_off,
-        "n_on": n_on, "n_off": n_off, "n_indet": n_indet,
+        "n_total": n_total, "n_truth_on": int(truth_on.sum()), "n_truth_off": int((~truth_on).sum()),
+        "n_on": int(call_on.sum()), "n_off": int(call_off.sum()), "n_indet": n_total - n_called,
         "tp": tp, "fp": fp, "tn": tn, "fn": fn,
-        "accuracy": (tp + tn) / max(n_conf, 1),
-        "ppv": tp / max(tp + fp, 1),
-        "npv": tn / max(tn + fn, 1),
-        "fpr": fp / max(fp + tn, 1),
-        "fnr": fn / max(fn + tp, 1),
-        "sensitivity": tp / max(tp + fn, 1),
-        "coverage": n_conf / max(n_total, 1),
+        "accuracy": _rate(tp + tn, n_called), "ppv": _rate(tp, tp + fp), "npv": _rate(tn, tn + fn),
+        "fpr": _rate(fp, fp + tn), "fnr": _rate(fn, fn + tp), "sensitivity": _rate(tp, tp + fn),
+        "coverage": _rate(n_called, n_total),
     }
 
 
@@ -2774,67 +1942,6 @@ def compute_onoff_confusion(
 # PAM50 centroid classifier (Parker et al. 2009, JCO 27:1160-1167)
 # ---------------------------------------------------------------------------
 
-# Centroid values from Parker et al. 2009, Supplementary Table 3.
-# Each entry: gene → [Basal, HER2, LumA, LumB, Normal]
-# Normal is retained in the raw centroids for completeness but excluded
-# from classification (see _PAM50_CLINICAL_SUBTYPES) because it
-# represents normal tissue contamination / low-TFx artefacts and is not
-# clinically actionable.
-_PAM50_SUBTYPES = ("Basal", "HER2", "LumA", "LumB", "Normal")
-_PAM50_CLINICAL_SUBTYPES = ("Basal", "HER2", "LumA", "LumB")
-
-_PAM50_CENTROIDS_RAW: Dict[str, List[float]] = {
-    "UBE2T":   [ 0.635,  0.286, -0.505,  0.215, -0.462],
-    "BIRC5":   [ 0.577,  0.315, -0.577,  0.290, -0.400],
-    "NUF2":    [ 0.558,  0.285, -0.524,  0.251, -0.383],
-    "CDC6":    [ 0.508,  0.190, -0.371,  0.156, -0.326],
-    "CCNB1":   [ 0.608,  0.257, -0.528,  0.244, -0.383],
-    "TYMS":    [ 0.502,  0.192, -0.408,  0.180, -0.291],
-    "MYBL2":   [ 0.534,  0.250, -0.480,  0.224, -0.341],
-    "CEP55":   [ 0.582,  0.258, -0.521,  0.254, -0.370],
-    "MELK":    [ 0.599,  0.226, -0.504,  0.218, -0.349],
-    "NDC80":   [ 0.534,  0.253, -0.491,  0.240, -0.339],
-    "RRM2":    [ 0.485,  0.179, -0.408,  0.171, -0.256],
-    "UBE2C":   [ 0.591,  0.268, -0.535,  0.256, -0.370],
-    "CENPF":   [ 0.525,  0.207, -0.440,  0.192, -0.304],
-    "PTTG1":   [ 0.520,  0.264, -0.510,  0.258, -0.337],
-    "EXO1":    [ 0.528,  0.214, -0.451,  0.213, -0.323],
-    "ORC6":    [ 0.440,  0.181, -0.374,  0.155, -0.236],
-    "ANLN":    [ 0.550,  0.212, -0.459,  0.208, -0.325],
-    "CCNE1":   [ 0.394,  0.170, -0.300,  0.086, -0.219],
-    "CDC20":   [ 0.560,  0.254, -0.505,  0.241, -0.350],
-    "MKI67":   [ 0.553,  0.226, -0.482,  0.223, -0.329],
-    "KIF2C":   [ 0.527,  0.246, -0.480,  0.233, -0.331],
-    "ACTR3B":  [ 0.283,  0.063, -0.187,  0.032, -0.126],
-    "MYC":     [ 0.273,  0.017, -0.109, -0.019, -0.101],
-    "EGFR":    [ 0.418, -0.105, -0.145, -0.143, -0.004],
-    "KRT5":    [ 0.449, -0.145, -0.157, -0.163,  0.029],
-    "PHGDH":   [ 0.342, -0.055, -0.159, -0.096, -0.006],
-    "CDH3":    [ 0.427, -0.038, -0.225, -0.089, -0.045],
-    "MIA":     [ 0.148, -0.025, -0.055, -0.029, -0.022],
-    "KRT17":   [ 0.444, -0.143, -0.155, -0.157,  0.018],
-    "FOXC1":   [ 0.375, -0.109, -0.136, -0.130,  0.005],
-    "SFRP1":   [-0.095, -0.174,  0.064, -0.093,  0.276],
-    "KRT14":   [ 0.382, -0.126, -0.146, -0.147,  0.049],
-    "ESR1":    [-0.381,  0.017,  0.289,  0.083,  0.015],
-    "SLC39A6": [-0.261,  0.041,  0.181,  0.046, -0.010],
-    "BAG1":    [-0.151,  0.013,  0.111,  0.022,  0.017],
-    "MAPT":    [-0.234,  0.009,  0.178,  0.014,  0.031],
-    "PGR":     [-0.259, -0.049,  0.243,  0.002,  0.066],
-    "CXXC5":   [-0.204,  0.045,  0.123,  0.039, -0.004],
-    "MLPH":    [-0.303,  0.046,  0.222,  0.040, -0.001],
-    "BCL2":    [-0.272, -0.006,  0.233,  0.001,  0.048],
-    "MDM2":    [-0.115,  0.016,  0.087,  0.007,  0.000],
-    "NAT1":    [-0.254,  0.048,  0.173,  0.013,  0.023],
-    "FOXA1":   [-0.349,  0.070,  0.245,  0.049, -0.024],
-    "BLVRA":   [-0.082,  0.028,  0.047,  0.008, -0.003],
-    "MMP11":   [-0.026,  0.084, -0.003,  0.014, -0.057],
-    "GPR160":  [-0.184,  0.055,  0.113,  0.031, -0.016],
-    "FGFR4":   [-0.054,  0.038,  0.016, -0.006,  0.002],
-    "GRB7":    [-0.101,  0.343, -0.066,  0.000, -0.088],
-    "TMEM45B": [-0.083,  0.132, -0.015,  0.007, -0.020],
-    "ERBB2":   [-0.146,  0.317, -0.050, -0.017, -0.036],
-}
 
 _PAM50_LABEL_MAP: Dict[str, str] = {
     "Basal": "Basal",
@@ -3142,6 +2249,28 @@ def compute_cox_univariate(
     return result_df
 
 
+def proportional_hazards_tests(fitter: Any, frame: pd.DataFrame, duration: str = "T") -> Dict[str, float]:
+    """Grambsch-Therneau tests of proportional hazards on rank-transformed time.
+
+    Returns one P value per model term and ``global`` for the joint test
+    (chi-square with as many degrees of freedom as terms). The smallest
+    term-specific P value is not a global test and is not returned as one.
+    """
+    from scipy import stats
+
+    residuals = fitter.compute_residuals(frame, kind="scaled_schoenfeld")
+    terms = list(fitter.params_.index)
+    # Time is ranked among event times, as in survival::cox.zph and lifelines; censored times carry no residual.
+    ranks = stats.rankdata(frame.loc[residuals.index, duration])
+    centred = ranks - ranks.mean()
+    score = centred @ residuals[terms].to_numpy()
+    variance = fitter.variance_matrix_.loc[terms, terms].to_numpy()
+    scale = len(residuals) * float((centred ** 2).sum())
+    tests = {term: float(stats.chi2.sf(score[index] ** 2 / (variance[index, index] * scale), 1)) for index, term in enumerate(terms)}
+    tests["global"] = float(stats.chi2.sf(float(score @ np.linalg.solve(variance, score)) / scale, len(terms)))
+    return tests
+
+
 def compute_cox_multivariate(
     time: pd.Series,
     event: pd.Series,
@@ -3172,8 +2301,11 @@ def compute_cox_multivariate(
     -------
     pd.DataFrame
         Rows = covariates, columns include ``HR``, ``HR_lo``, ``HR_hi``, ``p``,
-        ``n``, ``n_events``, and proportional-hazards diagnostics for both the
-        target term and the adjustment term.
+        ``n``, ``n_events``, and proportional-hazards diagnostics: ``ph_p`` and
+        ``ph_adjust_p`` for the two terms, ``ph_global_p`` for the joint
+        Grambsch-Therneau test of the model, and ``ph_min_p``, the smaller of
+        the two term tests (a screening aid, not a global test). ``q_value``
+        is Benjamini-Hochberg across all rows of *covariates_df*.
     """
     from lifelines import CoxPHFitter
     from lifelines.statistics import proportional_hazard_test
@@ -3199,6 +2331,7 @@ def compute_cox_multivariate(
                 "n_events": int(cph_df["E"].sum()),
                 "ph_p": np.nan,
                 "ph_adjust_p": np.nan,
+                "ph_global_p": np.nan,
                 "ph_min_p": np.nan,
             })
             continue
@@ -3224,6 +2357,9 @@ def compute_cox_multivariate(
             if adjust_name in ph_summary.index else np.nan
         )
         ph_min_p = float(pd.to_numeric(ph_summary["p"], errors="coerce").min())
+        # A covariate without spread is fitted as a constant; the joint test then has no defined variance.
+        constant_term = bool((cph_df[[col, adjust_name]].std() == 0).any())
+        ph_global_p = np.nan if constant_term else proportional_hazards_tests(cph, cph_df)["global"]
         results.append({
             "variable": col,
             "HR": float(summary.loc[col, "exp(coef)"]),
@@ -3234,6 +2370,7 @@ def compute_cox_multivariate(
             "n_events": int(cph_df["E"].sum()),
             "ph_p": ph_p,
             "ph_adjust_p": ph_adjust_p,
+            "ph_global_p": ph_global_p,
             "ph_min_p": ph_min_p,
         })
     result_df = pd.DataFrame(results)
@@ -3265,9 +2402,13 @@ def compute_logrank_p(
 # MDN Monte Carlo sampling
 # ---------------------------------------------------------------------------
 
-# Fixed constants matching model_utils.py
-_K_GAMMA = 0.75   # Gamma shape parameter (fixed)
-_Y_MAX = 19.93    # Expression ceiling
+# The mixture's fixed gamma shape and label ceiling come from the model itself.
+_K_GAMMA = K_GAMMA
+_Y_MAX = Y_MAX
+
+
+# Seed of the expression draws behind score intervals; fixed so that reruns reproduce them.
+MDN_DRAW_SEED = 42
 
 
 def mdn_monte_carlo_sample(
@@ -3330,41 +2471,6 @@ def mdn_monte_carlo_sample(
     return draws
 
 
-def mdn_predictive_variance(
-    pi_delta: pd.DataFrame,
-    pi_gamma: pd.DataFrame,
-    pi_normal: pd.DataFrame,
-    gamma_beta: pd.DataFrame,
-    normal_mean: pd.DataFrame,
-    normal_stdev: pd.DataFrame,
-) -> pd.DataFrame:
-    """Compute analytical predictive variance of the MDN mixture.
-
-    Var[X] = E[X^2] - (E[X])^2 where:
-      E[X]   = pi_gamma * K/beta + pi_normal * mu
-      E[X^2] = pi_gamma * K(K+1)/beta^2 + pi_normal * (mu^2 + sigma^2)
-
-    Returns a genes x samples DataFrame of variances (same shape as inputs).
-    """
-    pd_arr = pi_delta.values.astype(np.float64)
-    pg_arr = pi_gamma.values.astype(np.float64)
-    pn_arr = pi_normal.values.astype(np.float64)
-    gb_arr = np.maximum(gamma_beta.values.astype(np.float64), 1e-8)
-    nm_arr = normal_mean.values.astype(np.float64)
-    ns_arr = normal_stdev.values.astype(np.float64)
-
-    # E[X] (hurdle component contributes 0)
-    ex = pg_arr * (_K_GAMMA / gb_arr) + pn_arr * nm_arr
-
-    # E[X^2]
-    ex2 = (pg_arr * (_K_GAMMA * (_K_GAMMA + 1.0) / (gb_arr ** 2))
-           + pn_arr * (nm_arr ** 2 + ns_arr ** 2))
-
-    var = np.maximum(ex2 - ex ** 2, 1e-12)
-
-    return pd.DataFrame(var, index=pi_delta.index, columns=pi_delta.columns)
-
-
 def mdn_quantile_interval_wide(
     pi_delta: pd.DataFrame,
     pi_gamma: pd.DataFrame,
@@ -3377,7 +2483,7 @@ def mdn_quantile_interval_wide(
     """Compute wide lower/upper MDN quantile surfaces from stored mixture params."""
     import torch
 
-    from models.model_utils import mixture_quantile
+    from proteus.model import mixture_quantile
 
     if len(quantiles) != 2:
         raise ValueError("quantiles must contain exactly two probability levels")
@@ -3447,7 +2553,10 @@ def mdn_quantile_interval_wide(
             "normal_mu": torch.from_numpy(mu_flat[valid_flat]).float().unsqueeze(-1),
             "normal_sigma": torch.from_numpy(np.clip(sigma_flat[valid_flat], 1e-12, None)).float().unsqueeze(-1),
         }
-        q = mixture_quantile(mdn_params, quantiles=quantiles).cpu().numpy()
+        # The median surface asks for the same level twice; each distinct level is solved once.
+        levels = tuple(dict.fromkeys(quantiles))
+        solved = mixture_quantile(mdn_params, quantiles=levels).cpu().numpy()
+        q = solved[:, [levels.index(level) for level in quantiles]]
 
         lo_flat = lo_arr.reshape(-1)
         hi_flat = hi_arr.reshape(-1)

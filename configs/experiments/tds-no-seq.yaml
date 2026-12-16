@@ -1,0 +1,57 @@
+# BioDVN ablation without nucleotide sequence: signal tracks and every scalar.
+# Every other setting matches configs/experiments/tds.yaml, so this model differs
+# from the TDS model only in its inputs.
+# `proteus train` writes 5-fold CV to <output_dir>/CV-fold_<k>/;
+# `proteus train-full` writes all-sample weights to <output_dir>/full_train/.
+
+name: proteus_tds-no-seq-model
+output_dir: results_training/proteus_tds-no-seq-model
+
+data:
+  splits: data/TDS_sample-splits.tsv
+  background_expression: labels/HD-L_Log2CPMplus1.tsv  # healthy-donor RNA-seq behind every PHT background
+  seed: 23
+  steps_per_epoch: 4000
+  source_groups:
+    CRPC-RA: {cohorts: [CRPC-RA], target: true}
+    SCLC: {cohorts: [SCLC], target: true}
+    Prostate-Synthetic: {cohorts: [PC-PDX], target: false}
+    SCLC-Synthetic: {cohorts: [SCLC-PDX], target: false}
+    Healthy-Donor: {cohorts: [HD-L], target: false}
+
+model:
+  channel_mode: no_seq
+  head: mixture
+  signal_filters: 8
+  signal_ksize: 3
+  sequence_ksize: 9
+  interaction_ksize: 5
+  initial_reduction_channels: 64
+  n_reductions: 4
+  funnel_reduction_factor: 4
+  reduction_dilation: 3
+  encoder_start: 256
+  latent_size: 64
+  mdn_hidden: 64
+  mdn_final: 16
+  dropout_rate: 0.25
+
+loss:
+  beta_background: 2.0
+  beta_kl: 0.025
+
+training:
+  max_lr: 0.0005780455862980914
+  min_lr_ratio: 0.01
+  warmup_start_lr: 1.0e-5
+  warmup_frac: 0.056  # x 0.90 x 60 epochs = 3 warmup epochs
+  schedule_frac: 0.90  # cosine reaches its floor at epoch 54
+  weight_decay: 0.01
+  max_grad_norm: 10.0
+  epochs: 60
+  use_amp: true
+  ema_decay: 0.99995
+  grad_accum_steps: 1
+  genes_per_batch: 64
+  uniform_gene_fraction: 0.5
+  source_temperature: 0.5

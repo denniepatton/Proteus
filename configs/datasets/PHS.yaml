@@ -1,0 +1,14 @@
+# PHS.yaml
+# "PDX - HD - Synthetic" dataset of PDX+HD mixtures for use in benchmarking
+
+name: PHS
+
+# Profile directories, relative to input_dir
+tss_dir: "Admix_data/PHS/Triton_TSS/results/"
+gb_dir: "Admix_data/PHS/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: null
+  tumor_exp: null
+  background_exp: null

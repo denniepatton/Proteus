@@ -12,8 +12,8 @@ from __future__ import annotations
 import os
 import warnings
 from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import matplotlib as mpl
 import matplotlib.gridspec as gridspec
@@ -34,6 +34,47 @@ from .analysis_utils import (
     MIN_CORRELATION_N,
 )
 
+__all__ = [
+    'active_confidence_threshold_plot',
+    'add_tfx_size_legend',
+    'batch_gene_scatters',
+    'batch_sample_scatters',
+    'benchmark_cohort_boxplots',
+    'benchmark_cohort_histograms',
+    'benchmark_cohort_retention_curve',
+    'benchmark_depth_lines',
+    'benchmark_patient_onoff_confusion_plot',
+    'binary_status_boxplot',
+    'grouped_metric_boxes',
+    'ci_width_vs_absolute_residual_scatter',
+    'clinical_correlation_scatter',
+    'COHORT_MARKERS',
+    'confusion_matrix_heatmap',
+    'double_heatmap',
+    'enrichment_dot_plot',
+    'forest_plot',
+    'panel_size_curves',
+    'gene_target_scatter',
+    'inactive_confidence_threshold_plot',
+    'interval_forest',
+    'interval_points',
+    'interval_grid',
+    'benchmark_condition_panels',
+    'kaplan_meier_plot',
+    'metric_distribution',
+    'metric_distribution_by_variance',
+    'plot_pit_histogram',
+    'plot_reliability_scatter',
+    'plot_reliability_weights',
+    'plot_retention_curve',
+    'roc_gene_calling',
+    'sample_expression_kde',
+    'sample_scatter',
+    'seeded_strip_jitter',
+    'single_heatmap',
+    'volcano_plot',
+]
+
 # ---------------------------------------------------------------------------
 # Global style
 # ---------------------------------------------------------------------------
@@ -48,10 +89,7 @@ _PALETTE: Optional[Dict[str, str]] = None
 _ONOFF_COLOR = "#E68613"
 _ONOFF_OFF_COLOR = "#3B76AF"
 _WITHHELD_COLOR = "#D9D9D9"
-_SENSITIVITY_COLOR = "#2E8B57"
-_SPECIFICITY_COLOR = "#3F3F3F"
-_RESPONDER_COLOR = "#007191"
-_NON_RESPONDER_COLOR = "#F97C00"
+_CYCLE1_COLOR = "#007191"
 _PT_COLOR = "#D31F11"
 _MIXED_TARGET_SCATTER_COLOR = "#999999"
 _CROSSCOHORT_DRAW_ORDER: Tuple[str, ...] = (
@@ -122,20 +160,12 @@ def _color(subtype: str) -> str:
 
 
 def _contrast_group_display_name(group_name: str) -> str:
-    mapping = {
-        "NonResponder": "Non-Responder",
-        "Non-Responder": "Non-Responder",
-        "Death": "PT",
-    }
-    return mapping.get(group_name, group_name)
+    return {"Death": "PT"}.get(group_name, group_name)
 
 
 def _contrast_group_color(group_name: str, fallback: str) -> str:
     mapping = {
-        "Responder": _RESPONDER_COLOR,
-        "NonResponder": _NON_RESPONDER_COLOR,
-        "Non-Responder": _NON_RESPONDER_COLOR,
-        "C1": _RESPONDER_COLOR,
+        "C1": _CYCLE1_COLOR,
         "Death": _PT_COLOR,
         "PT": _PT_COLOR,
     }
@@ -159,6 +189,22 @@ def _darken(hex_color: str, factor: float = 0.6) -> str:
     """Return a darker shade of *hex_color* by scaling RGB toward black."""
     c = mpl.colors.to_rgb(hex_color)
     return mpl.colors.to_hex(tuple(ch * factor for ch in c))
+
+
+@contextmanager
+def seeded_strip_jitter(seed: int = 42):
+    """Fix the point jitter of seaborn strip plots drawn inside the block.
+
+    seaborn draws jitter from NumPy's global generator, so an unseeded strip
+    plot differs between runs of the same data. The caller's generator state
+    is restored on exit.
+    """
+    state = np.random.get_state()
+    np.random.seed(seed)
+    try:
+        yield
+    finally:
+        np.random.set_state(state)
 
 
 def _ensure_dir(path: str) -> None:
@@ -1231,115 +1277,6 @@ def plot_pit_histogram(
     plt.close(fig)
 
 
-def plot_prediction_calibration_curve(
-    raw_curve: pd.DataFrame,
-    calibrated_curve: pd.DataFrame,
-    name: str,
-    *,
-    title: Optional[str] = None,
-) -> None:
-    """Plot binned mean truth vs mean prediction before/after point calibration."""
-    _ensure_dir(name)
-    if raw_curve.empty and calibrated_curve.empty:
-        return
-
-    frames = [df for df in (raw_curve, calibrated_curve) if df is not None and not df.empty]
-    mean_pred = np.concatenate([df["mean_pred"].to_numpy(dtype=np.float64) for df in frames])
-    mean_truth = np.concatenate([df["mean_truth"].to_numpy(dtype=np.float64) for df in frames])
-    lo = float(min(np.nanmin(mean_pred), np.nanmin(mean_truth)))
-    hi = float(max(np.nanmax(mean_pred), np.nanmax(mean_truth)))
-    pad = max(0.05 * (hi - lo), 0.1)
-
-    fig, ax = plt.subplots(figsize=(6, 6))
-    ax.plot([lo - pad, hi + pad], [lo - pad, hi + pad], "k--", lw=0.8, alpha=0.5, label="Ideal")
-    if raw_curve is not None and not raw_curve.empty:
-        ax.plot(
-            raw_curve["mean_pred"],
-            raw_curve["mean_truth"],
-            "o-",
-            color="#0077BB",
-            label="Raw",
-            markersize=5,
-        )
-    if calibrated_curve is not None and not calibrated_curve.empty:
-        ax.plot(
-            calibrated_curve["mean_pred"],
-            calibrated_curve["mean_truth"],
-            "s-",
-            color="#EE7733",
-            label="Calibrated",
-            markersize=5,
-        )
-    ax.set_xlabel("Binned mean prediction")
-    ax.set_ylabel("Binned mean truth")
-    ax.set_xlim(lo - pad, hi + pad)
-    ax.set_ylim(lo - pad, hi + pad)
-    ax.set_box_aspect(1)
-    ax.grid(True, alpha=0.2)
-    ax.legend(fontsize=9, loc="best")
-    ax.set_title(title or "Point Prediction Calibration")
-
-    fig.tight_layout()
-    fig.savefig(f"{name}.pdf", bbox_inches="tight")
-    plt.close(fig)
-
-
-def plot_shrinkage_scatter(
-    raw_values: pd.Series,
-    shrunk_values: pd.Series,
-    name: str,
-    *,
-    title: str,
-    x_label: str,
-    y_label: str,
-) -> None:
-    """Scatter raw vs shrunk calibration coefficients with an identity line."""
-    _ensure_dir(name)
-    raw = pd.to_numeric(raw_values, errors="coerce").to_numpy(dtype=np.float64)
-    shrunk = pd.to_numeric(shrunk_values, errors="coerce").to_numpy(dtype=np.float64)
-    valid = np.isfinite(raw) & np.isfinite(shrunk)
-    if int(valid.sum()) < MIN_CORRELATION_N:
-        return
-
-    raw = raw[valid]
-    shrunk = shrunk[valid]
-    corr_stats = _compute_correlation_stats(raw, shrunk)
-    lo = float(min(np.nanmin(raw), np.nanmin(shrunk)))
-    hi = float(max(np.nanmax(raw), np.nanmax(shrunk)))
-    pad = max(0.05 * (hi - lo), 0.05)
-
-    fig, ax = plt.subplots(figsize=(6, 6))
-    ax.scatter(raw, shrunk, s=9, alpha=0.18, c="#0077BB", edgecolors="none", rasterized=True)
-    ax.plot([lo - pad, hi + pad], [lo - pad, hi + pad], "k--", lw=0.8, alpha=0.5)
-    ax.set_xlabel(x_label)
-    ax.set_ylabel(y_label)
-    ax.set_xlim(lo - pad, hi + pad)
-    ax.set_ylim(lo - pad, hi + pad)
-    ax.set_box_aspect(1)
-    ax.grid(True, alpha=0.2)
-    ax.set_title(title)
-    ax.text(
-        0.05,
-        0.95,
-        "\n".join([
-            _format_correlation_line(
-                "Spearman ρ",
-                corr_stats["spearman_rho"],
-                corr_stats["spearman_p"],
-            ),
-            f"n = {int(corr_stats['n'])}",
-        ]),
-        transform=ax.transAxes,
-        fontsize=9,
-        va="top",
-        bbox=dict(boxstyle="round,pad=0.3", fc="white", alpha=0.8),
-    )
-
-    fig.tight_layout()
-    fig.savefig(f"{name}.pdf", bbox_inches="tight")
-    plt.close(fig)
-
-
 def plot_reliability_scatter(
     predicted_r: pd.Series,
     true_r: pd.Series,
@@ -1643,9 +1580,18 @@ _BENCH_FALLBACK_COLORS = [
     "#332288", "#DDCC77", "#882255", "#44AA99", "#88CCEE", "#AA4499",
 ]
 
+# Fixed colours of the baselines and of the comparators added in revision; the submitted
+# models take theirs from reference/palette.tsv, so their colours are those of the submitted panels.
 _BENCH_EXPLICIT_COLORS = {
-    "Naive": "#8F8F8F",
     "Proteus": "#1F78B4",
+    "Proteus_ScalarsOnly": "#00695C",
+    "Proteus_SignalsOnly": "#26C6DA",
+    "Proteus_SignalsTSS": "#0097A7",
+    "Proteus_Point": "#5C6BC0",
+    "XGBoost_Full": "#332288",
+    "kNN_cfDNA": "#DDCC77",
+    "APEX": "#882255",
+    "TrainingMean": "#5A5A5A",
 }
 
 
@@ -1661,15 +1607,6 @@ def _bench_parent_model_name(model_name: str) -> str:
             return model_name[: -len(suffix)]
     return model_name
 
-
-def _bench_display_label(model_name: str) -> str:
-    return (
-        model_name
-        .replace(" (adjusted)", "\nAdjusted")
-        .replace(" (uncertainty-aware, 90% CI)", "\nUncertainty-aware\n90% CI")
-        .replace(" (uncertainty-aware, 50% CI)", "\nUncertainty-aware\n50% CI")
-        .replace(" (uncertainty-aware)", "\nUncertainty-aware")
-    )
 
 
 def _bench_color_map(model_names: Sequence[str]) -> Dict[str, str]:
@@ -1696,6 +1633,7 @@ def benchmark_depth_lines(
     model_order: Sequence[str],
     metric_defs: Optional[Sequence[Tuple[str, str]]] = None,
     title: Optional[str] = None,
+    interval_suffixes: Optional[Tuple[str, str]] = None,
 ) -> None:
     """Line plots of one or more metrics vs TFx for a single sequencing depth.
 
@@ -1706,6 +1644,13 @@ def benchmark_depth_lines(
         ``model``, and metric columns.
     depth : str
         Depth filter value (e.g. "10x" or "5x").
+    interval_suffixes : (low, high) suffixes of the interval columns of each
+        metric (``gvw_rho_ci_low``); when given, the interval is drawn
+        through every point.
+
+    Models are spread side by side around each tumor fraction, in
+    ``model_order``, so that points and intervals do not hide one another;
+    the tick marks the tumor fraction they all share.
     """
     _ensure_dir(name)
     cmap = _bench_color_map(model_order)
@@ -1746,12 +1691,12 @@ def benchmark_depth_lines(
         fig.set_size_inches(*fig_size)
 
     legend_handles = []
-    preferred_draw_order = ["Naive", "EPIC", "XGBoost", "Proteus"]
+    preferred_draw_order = ["TrainingMean", "EPIC", "XGBoost", "Proteus"]
     model_order_index = {model_name: idx for idx, model_name in enumerate(model_order)}
 
     def _draw_priority(model_name: str) -> tuple[int, int]:
         lower_name = model_name.lower()
-        if lower_name == "naive":
+        if lower_name == "trainingmean":
             return (0, model_order_index.get(model_name, len(model_order_index)))
         if "epic" in lower_name:
             return (1, model_order_index.get(model_name, len(model_order_index)))
@@ -1762,6 +1707,16 @@ def benchmark_depth_lines(
         return (len(preferred_draw_order), model_order_index.get(model_name, len(model_order_index)))
 
     ordered_models = sorted(model_order, key=_draw_priority)
+    # The axis is logarithmic, so equal spacing is a constant factor; the models
+    # together span 60% of the narrowest gap between neighbouring tumor fractions.
+    tfx_levels = np.sort(sub["tfx_numeric"].unique())
+    narrowest_gap = float(np.min(np.diff(np.log10(tfx_levels)))) if tfx_levels.size > 1 else 0.3
+    plotted_models = [model for model in model_order if model in set(sub["model"])]
+    dodge_step = 0.6 * narrowest_gap / max(len(plotted_models) - 1, 1)
+    dodge = {
+        model: 10.0 ** ((position - (len(plotted_models) - 1) / 2.0) * dodge_step)
+        for position, model in enumerate(plotted_models)
+    }
     for idx, (col, label) in enumerate(metric_defs):
         ri, ci = divmod(idx, n_cols)
         ax = axes[ri, ci]
@@ -1770,10 +1725,14 @@ def benchmark_depth_lines(
             if msub.empty or col not in msub.columns or msub[col].isna().all():
                 continue
             color = cmap.get(model, "#BBBBBB")
-            line, = ax.plot(msub["tfx_numeric"], msub[col], "o-",
-                            color=color, markersize=8, linewidth=1.4,
+            x_positions = msub["tfx_numeric"].to_numpy(dtype=float) * dodge[model]
+            line, = ax.plot(x_positions, msub[col], "o-",
+                            color=color, markersize=6, linewidth=1.2,
                             markeredgecolor=_darken(color),
-                            markeredgewidth=1.2)
+                            markeredgewidth=1.0)
+            if interval_suffixes is not None and f"{col}{interval_suffixes[0]}" in msub.columns:
+                ax.vlines(x_positions, msub[f"{col}{interval_suffixes[0]}"], msub[f"{col}{interval_suffixes[1]}"],
+                          color=_darken(color), linewidth=1.1)
             if idx == 0:
                 legend_handles.append((line, model))
         ax.set_xlabel("Tumor Fraction (TFx)", fontsize=9)
@@ -1818,7 +1777,8 @@ def benchmark_cohort_boxplots(
     title: str,
     cohort_order: Sequence[str],
     model_order: Sequence[str],
-    naive_model: str = "Naive",
+    reference_model: str = "TrainingMean",
+    interval_cols: Optional[Tuple[str, str]] = None,
 ) -> None:
     """Single-panel cohort-paired box/dot plots, one group per model.
 
@@ -1826,7 +1786,8 @@ def benchmark_cohort_boxplots(
     Both cohorts are shown side-by-side within each model group.  For
     scalar data (one value per model per cohort), different marker symbols
     distinguish cohorts (square / triangle).  A dashed gray line marks the
-    Naive model's grand mean for reference.
+    grand mean of ``reference_model``, the baseline. ``interval_cols`` names the
+    (low, high) columns of an interval drawn through each scalar marker.
     """
     _ensure_dir(name)
     cmap = _bench_color_map(model_order)
@@ -1856,18 +1817,16 @@ def benchmark_cohort_boxplots(
     fig_width = max(5, 0.7 * n_models + 2)
     fig, ax = plt.subplots(figsize=(fig_width, 5))
 
-    # Naive reference line
-    naive_vals = metrics_table.loc[
-        metrics_table["model"] == naive_model, metric_col
+    reference_vals = metrics_table.loc[
+        metrics_table["model"] == reference_model, metric_col
     ].dropna().values
-    if len(naive_vals) > 0:
-        ax.axhline(float(np.mean(naive_vals)), color="#BBBBBB",
+    if len(reference_vals) > 0:
+        ax.axhline(float(np.mean(reference_vals)), color="#BBBBBB",
                    ls="--", lw=1.2, zorder=0)
 
     if all_scalar:
         # Dot plot: circle markers for all cohorts; second cohort gets
         # different marker to distinguish.
-        from matplotlib.patches import Patch
         group_width = 0.3
         offsets = np.linspace(-group_width / 2, group_width / 2, n_cohorts)
         cohort_alpha = {c: 0.55 + 0.15 * i for i, c in enumerate(cohort_order)}
@@ -1890,6 +1849,13 @@ def benchmark_cohort_boxplots(
                         color=color, markeredgecolor=_darken(color),
                     markeredgewidth=1.4, alpha=alpha, zorder=3,
                         linestyle="none")
+                if interval_cols is not None:
+                    bounds = metrics_table.loc[
+                        (metrics_table["model"] == model) &
+                        (metrics_table["cohort"] == cohort), list(interval_cols)
+                    ].dropna().values
+                    if len(bounds):
+                        ax.vlines(x, bounds[0][0], bounds[0][1], color=_darken(color), linewidth=1.4, zorder=4)
 
         # Legend: proxy patches
         legend_patches = []
@@ -1907,6 +1873,9 @@ def benchmark_cohort_boxplots(
         ax.set_xticklabels(present_models, rotation=55, ha="right", fontsize=7)
         # Auto-scale y
         all_vals = metrics_table[metric_col].dropna().values
+        if interval_cols is not None:
+            all_vals = np.concatenate([all_vals, metrics_table[list(interval_cols)].to_numpy(dtype=np.float64).ravel()])
+            all_vals = all_vals[np.isfinite(all_vals)]
         if len(all_vals):
             ymin, ymax = float(np.min(all_vals)), float(np.max(all_vals))
             margin = max(0.05 * (ymax - ymin), 0.02)
@@ -2164,72 +2133,6 @@ def benchmark_cohort_retention_curve(
     plt.close(fig)
 
 
-def benchmark_cohort_metrics_lines(
-    metrics_table: pd.DataFrame,
-    name: str,
-    *,
-    cohort_order: Sequence[str],
-    model_order: Sequence[str],
-) -> None:
-    """Multi-metric panel (2×3) showing scalar metrics per model per cohort.
-
-    Similar to ``benchmark_ecdna_lines`` but the x-axis is the cohort
-    (categorical) rather than eCDNA.  One dot per (model, cohort).
-    """
-    _ensure_dir(name)
-    cmap = _bench_color_map(model_order)
-
-    metric_defs = [
-        ("gvw_rho", "GVW Spearman ρ"),
-        ("mean_top10pct_gene_rho", "Mean ρ (Top 10% Var.)"),
-        ("median_gene_rho", "Median Gene Spearman ρ"),
-        ("mean_gene_rho", "Mean Gene Spearman ρ"),
-        ("sample_rho_mean", "Mean Sample Spearman ρ"),
-        ("rmse", "Mean Gene RMSE"),
-    ]
-
-    n_rows, n_cols = 3, 2
-    fig, axes = plt.subplots(n_rows, n_cols, figsize=(12, 12), squeeze=False)
-
-    legend_handles = []
-    x_positions = list(range(len(cohort_order)))
-    for idx, (col, label) in enumerate(metric_defs):
-        ri, ci = divmod(idx, n_cols)
-        ax = axes[ri, ci]
-        for model in model_order:
-            sub = metrics_table[metrics_table["model"] == model]
-            if sub.empty or col not in sub.columns or sub[col].isna().all():
-                continue
-            color = cmap.get(model, "#BBBBBB")
-            y_vals = []
-            for cohort in cohort_order:
-                v = sub.loc[sub["cohort"] == cohort, col].values
-                y_vals.append(float(v[0]) if len(v) > 0 else np.nan)
-            line, = ax.plot(x_positions, y_vals, "o-",
-                            color=color, markersize=16, linewidth=1.4,
-                            markeredgecolor=_darken(color),
-                            markeredgewidth=1.2)
-            if idx == 0:
-                legend_handles.append((line, model))
-        ax.set_xticks(x_positions)
-        ax.set_xticklabels(cohort_order, fontsize=9)
-        ax.set_ylabel(label, fontsize=9)
-        ax.set_title(label, fontsize=10, fontweight="bold")
-        ax.grid(True, alpha=0.3)
-
-    if legend_handles:
-        handles, labels = zip(*legend_handles)
-        fig.legend(handles, labels, loc="lower center",
-                   ncol=min(len(labels), 6), fontsize=8,
-                   framealpha=0.8, bbox_to_anchor=(0.5, -0.02))
-
-    fig.suptitle("Benchmark Metrics by Cohort",
-                 fontsize=13, fontweight="bold")
-    fig.tight_layout(rect=[0, 0.04, 1, 0.97])
-    fig.savefig(f"{name}.pdf", bbox_inches="tight")
-    plt.close(fig)
-
-
 # ---------------------------------------------------------------------------
 # Volcano plot (limma DE results)
 # ---------------------------------------------------------------------------
@@ -2240,7 +2143,6 @@ def volcano_plot(
     padj_thresh: float = 0.05,
     lfc_thresh: float = 1.0,
     contrast_name: str = "NEPC-ARPC",
-    n_label: int = 20,
 ) -> None:
     """Volcano plot from limma topTable results.
 
@@ -2250,7 +2152,6 @@ def volcano_plot(
         padj_thresh: Adjusted p-value significance threshold.
         lfc_thresh: Absolute log2 fold-change threshold.
         contrast_name: Contrast string (group2-group1) for axis label.
-        n_label: Ignored; volcano plots no longer label genes directly.
     """
     _ensure_dir(os.path.dirname(name))
     pal = _palette()
@@ -2484,33 +2385,11 @@ def enrichment_dot_plot(
 # Binary status boxplot (e.g. receptor status 0/1 vs gene expression)
 # =====================================================================
 
-def binary_status_boxplot(
-    values_0: np.ndarray,
-    values_1: np.ndarray,
-    name: str,
-    *,
-    xlabel: str = "Status",
-    ylabel: str = "Predicted Expression (log₂CPM+1)",
-    title: str = "",
-    label_0: str = "Negative (0)",
-    label_1: str = "Positive (1)",
-    pval: Optional[float] = None,
-) -> None:
-    """Paired boxplot with strip overlay for binary status comparison.
+_STATUS_BOX_COLORS = ("#BBDDEE", "#EE9955")
 
-    Draws two boxes (status 0 and 1) with individual data points
-    overlaid, and annotates with a p-value (typically Mann-Whitney U).
-    """
-    _ensure_dir(name)
-    pal = load_palette()
 
-    fig, ax = plt.subplots(figsize=(4, 5))
-
-    data = [np.asarray(values_0, dtype=float),
-            np.asarray(values_1, dtype=float)]
-    positions = [0, 1]
-    colors = ["#BBDDEE", "#EE9955"]
-
+def _draw_boxes(ax: plt.Axes, data: Sequence[np.ndarray], positions: Sequence[float], colors: Sequence[str]) -> None:
+    """Filled boxes without fliers: the box of every two-status comparison, whose points are drawn over it."""
     bp = ax.boxplot(
         data, positions=positions, widths=0.5,
         patch_artist=True,
@@ -2523,11 +2402,136 @@ def binary_status_boxplot(
         patch.set_alpha(0.6)
         patch.set_edgecolor("black")
 
+
+def grouped_metric_boxes(
+    table: pd.DataFrame,
+    name: str,
+    *,
+    metrics: Mapping[str, str],
+    group: str,
+    group_order: Sequence[str],
+    status: str,
+    status_order: Sequence[str],
+    pvalues: Optional[Mapping[Tuple[str, str], float]] = None,
+    title: str = "",
+) -> None:
+    """One panel per metric: within every group, a box with its points for each of two statuses.
+
+    ``metrics`` maps a column of ``table`` to its axis label. ``pvalues``
+    maps (metric, group) to the P value written over that group's boxes; a
+    missing or non-finite value writes nothing.
+    """
+    fig, axes = plt.subplots(1, len(metrics), figsize=(0.8 + 3.2 * len(metrics), 4.8), squeeze=False)
+    rng = np.random.default_rng(42)
+    for ax, (metric, label) in zip(axes[0], metrics.items()):
+        ticks: List[float] = []
+        tick_labels: List[str] = []
+        brackets: List[Tuple[List[float], float, float]] = []
+        for group_index, group_value in enumerate(group_order):
+            rows = table.loc[table[group] == group_value]
+            data = [rows.loc[rows[status] == value, metric].dropna().to_numpy(dtype=float) for value in status_order]
+            positions = [2.6 * group_index + offset for offset in range(len(status_order))]
+            present = [index for index, values in enumerate(data) if len(values)]
+            if present:
+                _draw_boxes(ax, [data[index] for index in present], [positions[index] for index in present], [_STATUS_BOX_COLORS[index] for index in present])
+            for index in present:
+                ax.scatter(
+                    positions[index] + rng.uniform(-0.12, 0.12, size=len(data[index])), data[index], color=_STATUS_BOX_COLORS[index],
+                    edgecolor="black", linewidth=0.6, s=26, zorder=4, alpha=0.85,
+                )
+            ticks += positions
+            tick_labels += [f"{value}\nn={len(values)}" for value, values in zip(status_order, data)]
+            ax.text(float(np.mean(positions)), -0.17, str(group_value), transform=ax.get_xaxis_transform(), ha="center", va="top", fontsize=10, fontweight="bold")
+            p_value = (pvalues or {}).get((metric, group_value), np.nan)
+            if len(present) == len(data) and np.isfinite(p_value):
+                brackets.append((positions, max(float(values.max()) for values in data), float(p_value)))
+        low, high = ax.get_ylim()
+        span = high - low
+        for positions, top, p_value in brackets:
+            y = top + 0.06 * span
+            ax.plot([positions[0], positions[0], positions[-1], positions[-1]], [y - 0.015 * span, y, y, y - 0.015 * span], lw=1.0, color="black")
+            ax.text(float(np.mean(positions)), y + 0.01 * span, format_pval(p_value), ha="center", va="bottom", fontsize=8)
+        if brackets:
+            ax.set_ylim(low, max(high, max(top for _, top, _ in brackets) + 0.16 * span))
+        ax.set_xticks(ticks)
+        ax.set_xticklabels(tick_labels, fontsize=8)
+        ax.set_ylabel(label, fontsize=10)
+        ax.grid(True, axis="y", alpha=0.3)
+    if title:
+        fig.suptitle(title, fontsize=12, fontweight="bold")
+    fig.tight_layout()
+    _save_with_table(fig, table, name)
+
+
+def binary_status_boxplot(
+    values_0: np.ndarray,
+    values_1: np.ndarray,
+    name: str,
+    *,
+    xlabel: str = "Status",
+    ylabel: str = "Predicted Expression (log₂CPM+1)",
+    title: str = "",
+    label_0: str = "Negative (0)",
+    label_1: str = "Positive (1)",
+    pval: Optional[float] = None,
+    tfx_0: Optional[Sequence[float]] = None,
+    tfx_1: Optional[Sequence[float]] = None,
+    patient_labels_0: Optional[Sequence[str]] = None,
+    patient_labels_1: Optional[Sequence[str]] = None,
+) -> None:
+    """Paired boxplot with strip overlay for binary status comparison.
+
+    Draws two boxes (status 0 and 1) with individual data points
+    overlaid, and annotates with a p-value (typically Mann-Whitney U).
+    """
+    for values, fractions, labels in (
+        (values_0, tfx_0, patient_labels_0),
+        (values_1, tfx_1, patient_labels_1),
+    ):
+        if fractions is not None and len(fractions) != len(values):
+            raise ValueError("Boxplot TFx values must align with patient values")
+        if labels is not None and len(labels) != len(values):
+            raise ValueError("Boxplot patient labels must align with patient values")
+    _ensure_dir(name)
+
+    fig, ax = plt.subplots(figsize=(4, 5))
+
+    data = [np.asarray(values_0, dtype=float),
+            np.asarray(values_1, dtype=float)]
+    positions = [0, 1]
+    colors = list(_STATUS_BOX_COLORS)
+
+    _draw_boxes(ax, data, positions, colors)
+
     # Strip overlay
-    for pos, vals, c in zip(positions, data, colors):
+    has_tfx = tfx_0 is not None or tfx_1 is not None
+    tfx_scatter = None
+    for pos, vals, c, fractions, labels in zip(
+        positions, data, colors, (tfx_0, tfx_1), (patient_labels_0, patient_labels_1),
+    ):
         jitter = np.random.default_rng(42).uniform(-0.12, 0.12, size=len(vals))
-        ax.scatter(pos + jitter, vals, color=c, edgecolor="black",
-                   linewidth=0.6, s=40, zorder=4, alpha=0.85)
+        if fractions is None:
+            ax.scatter(pos + jitter, vals, color=c, edgecolor="black",
+                       linewidth=0.6, s=40, zorder=4, alpha=0.85)
+        else:
+            fraction_values = np.asarray(fractions, dtype=float)
+            finite_tfx = np.isfinite(fraction_values)
+            if finite_tfx.any():
+                tfx_scatter = ax.scatter(
+                    pos + jitter[finite_tfx], vals[finite_tfx],
+                    c=fraction_values[finite_tfx], cmap="viridis", vmin=0, vmax=1,
+                    edgecolor="black", linewidth=0.6, s=40, zorder=4, alpha=0.85,
+                )
+            if (~finite_tfx).any():
+                ax.scatter(pos + jitter[~finite_tfx], vals[~finite_tfx],
+                           color="gray", edgecolor="black", linewidth=0.6,
+                           s=40, zorder=4, alpha=0.85)
+        if labels is not None:
+            for x_value, y_value, patient_label in zip(pos + jitter, vals, labels):
+                ax.annotate(patient_label, (x_value, y_value),
+                            xytext=(4, 2), textcoords="offset points", fontsize=6)
+    if has_tfx and tfx_scatter is not None:
+        fig.colorbar(tfx_scatter, ax=ax, pad=0.03, label="Primary cfDNA TFx")
 
     ax.set_xticks(positions)
     ax.set_xticklabels([label_0, label_1], fontsize=11)
@@ -2629,6 +2633,7 @@ def forest_plot(
     label_col: str = "variable",
     sig_threshold: float = 0.05,
     mv_only: bool = False,
+    qval_col: str = "q_value",
 ) -> None:
     """Horizontal forest plot of hazard ratios with 95% CI.
 
@@ -2646,6 +2651,13 @@ def forest_plot(
     When *mv_only* is True, only the multivariate/TFx-adjusted HRs are
     drawn (the univariate series is omitted). ``hr_table`` still supplies
     the variable ordering and labels; a multivariate table is required.
+
+    Marker fill reports the nominal P value. Where a table carries
+    *qval_col* (Benjamini-Hochberg across the whole family it was fitted in,
+    which can be larger than the rows shown), the q value is printed beside
+    each P value and the label of a row with q below *sig_threshold* in the
+    adjusted model (the unadjusted one when no adjusted table is given) is
+    bold, so nominal and multiplicity-adjusted evidence are told apart.
     """
     _ensure_dir(name)
 
@@ -2687,7 +2699,12 @@ def forest_plot(
             mv_map[str(row[label_col])] = {
                 "HR": float(row[hr_col]), "lo": float(row[lo_col]),
                 "hi": float(row[hi_col]), "p": float(row[pval_col]),
+                "q": float(row[qval_col]) if qval_col in hr_table_mv.columns else float("nan"),
             }
+    qvals = df[qval_col].values.astype(float) if qval_col in df.columns else np.full(n, np.nan)
+
+    def _with_q(p_text: str, q_value: float) -> str:
+        return f"{p_text} (q = {q_value:.2g})" if np.isfinite(q_value) else p_text
 
     # Vertical offset for uni vs mv when both present. In mv-only mode the
     # multivariate markers are centred on each row.
@@ -2736,7 +2753,12 @@ def forest_plot(
     ax.set_yticks(y_pos)
     labels = df[label_col].values
     cleaned = [str(l).replace("HALLMARK_", "").replace("_", " ") for l in labels]
-    ax.set_yticklabels(cleaned, fontsize=8)
+    tick_labels = ax.set_yticklabels(cleaned, fontsize=8)
+    for i, tick_label in enumerate(tick_labels):
+        mv = mv_map.get(str(df[label_col].iloc[i]))
+        family_q = mv["q"] if has_mv and mv is not None else qvals[i]
+        if np.isfinite(family_q) and family_q < sig_threshold:
+            tick_label.set_fontweight("bold")
 
     # P-value text on right side
     if mv_only:
@@ -2752,11 +2774,11 @@ def forest_plot(
         if mv_only:
             if mv is None or not np.isfinite(mv["p"]):
                 continue
-            pv_str = format_pval(mv["p"])
+            pv_str = _with_q(format_pval(mv["p"]), mv["q"])
         else:
-            pv_str = format_pval(pvals[i])
+            pv_str = _with_q(format_pval(pvals[i]), qvals[i])
             if has_mv and mv is not None and np.isfinite(mv["p"]):
-                pv_str += f"  |  {format_pval(mv['p'])}"
+                pv_str += f"  |  {_with_q(format_pval(mv['p']), mv['q'])}"
         ax.text(x_max, y_pos[i], pv_str,
                 va="center", fontsize=7, color="#555555")
 
@@ -2786,8 +2808,9 @@ def forest_plot(
                 Line2D([0], [0], color=_MAROON_FADED, marker="o", markersize=6,
                        lw=1.5, alpha=0.45, label="Multivariate / TFx-adj. (n.s.)"),
             ]
-        ax.legend(handles=legend_elements, fontsize=7, loc="lower right",
-                  framealpha=0.9)
+        # Below the axis: at the side the legend covered the P values of the top row.
+        ax.legend(handles=legend_elements, fontsize=7, loc="upper center", ncol=2,
+                  bbox_to_anchor=(0.5, -0.06), framealpha=0.9)
 
     fig.tight_layout()
     fig.savefig(f"{name}.pdf", bbox_inches="tight")
@@ -2814,6 +2837,8 @@ def kaplan_meier_plot(
 
     Uses the lifelines ``KaplanMeierFitter`` to compute and plot
     survival curves with confidence bands and an optional log-rank p-value.
+    The number of patients still at risk in each group is printed beneath
+    the time axis.
     """
     from lifelines import KaplanMeierFitter
 
@@ -2845,6 +2870,18 @@ def kaplan_meier_plot(
     # data axes get equal on-screen length regardless of their differing units.
     ax.set_box_aspect(1)
     fig.tight_layout()
+    # Patients still under observation at each labelled time, one row per group in the group's colour.
+    # The ticks are frozen first so that the counts stay under the labels they belong to.
+    longest = max(float(np.max(time_lo)), float(np.max(time_hi)))
+    ticks = [tick for tick in ax.get_xticks() if 0 <= tick <= longest]
+    ax.set_xticks(ticks)
+    ax.text(0.0, -0.20, "At risk", transform=ax.transAxes, ha="left", va="top", fontsize=9, fontweight="bold")
+    for row, (arr_t, color) in enumerate([(time_lo, colors[0]), (time_hi, colors[1])]):
+        for tick in ticks:
+            ax.text(
+                tick, -0.27 - 0.07 * row, str(int((np.asarray(arr_t, dtype=float) >= tick).sum())),
+                transform=ax.get_xaxis_transform(), ha="center", va="top", fontsize=9, color=color,
+            )
     fig.savefig(f"{name}.pdf", bbox_inches="tight")
     plt.close(fig)
 
@@ -2960,9 +2997,15 @@ def clinical_correlation_scatter(
     # Regression line
     from scipy.stats import linregress as _lr
     slope, intercept, _, _, _ = _lr(x_series.values, y_series.values)
-    x_line = np.linspace(float(np.min(x_series.values)), float(np.max(x_series.values)), 100)
+    # The limits are fixed from the points so that the fit line crosses the whole panel.
+    ax.margins(0.06)
+    ax.autoscale_view()
+    x_limits, y_limits = ax.get_xlim(), ax.get_ylim()
+    x_line = np.linspace(x_limits[0], x_limits[1], 100)
     ax.plot(x_line, slope * x_line + intercept, color="#CC3311",
             lw=1.8, ls="-", alpha=0.8)
+    ax.set_xlim(x_limits)
+    ax.set_ylim(y_limits)
 
     # Correlation annotations
     annot = (
@@ -3005,150 +3048,6 @@ def clinical_correlation_scatter(
     fig.tight_layout()
     fig.savefig(f"{name}.pdf", bbox_inches="tight")
     plt.close(fig)
-
-
-def colored_status_scatter(
-    x_vals: pd.Series | Sequence[float] | np.ndarray,
-    y_vals: pd.Series | Sequence[float] | np.ndarray,
-    status: pd.Series | Sequence[float] | np.ndarray,
-    name: str,
-    *,
-    xlabel: str = "",
-    ylabel: str = "",
-    title: str = "",
-    label_pos: str = "Positive",
-    label_neg: str = "Negative",
-    pos_color: str = "#CC3311",
-    neg_color: str = "#0077BB",
-    min_n: int = 3,
-) -> None:
-    """Scatter of two continuous variables colored by a binary status.
-
-    Points are colored positive/negative/unknown from ``status`` (1/0/NaN), a
-    least-squares line is fit over all finite pairs, and the panel title carries
-    the Spearman rank correlation. Designed for small paired cohorts where the
-    standard cohort scatter's minimum-n gate would suppress the plot entirely.
-    """
-    _ensure_dir(name)
-    x = pd.to_numeric(pd.Series(x_vals), errors="coerce")
-    y = pd.to_numeric(pd.Series(y_vals), errors="coerce")
-    st = pd.to_numeric(pd.Series(status), errors="coerce")
-    if isinstance(x_vals, pd.Series):
-        x.index = x_vals.index
-    if isinstance(y_vals, pd.Series):
-        y.index = y_vals.index
-    if isinstance(status, pd.Series):
-        st.index = status.index
-
-    shared = x.index.intersection(y.index)
-    x, y = x.loc[shared], y.loc[shared]
-    st = st.reindex(shared)
-    mask = np.isfinite(x.to_numpy()) & np.isfinite(y.to_numpy())
-    if int(mask.sum()) < min_n:
-        return
-    x, y, st = x[mask], y[mask], st[mask]
-
-    rho, pval = spearmanr(x.to_numpy(), y.to_numpy())
-
-    fig, ax = plt.subplots(figsize=(5.5, 5.5))
-    st_arr = st.to_numpy()
-    colors = np.where(
-        st_arr == 1.0, pos_color, np.where(st_arr == 0.0, neg_color, "#999999")
-    )
-    ax.scatter(
-        x.to_numpy(), y.to_numpy(), c=colors, s=90,
-        edgecolors="black", linewidths=0.5, alpha=0.85,
-    )
-
-    from scipy.stats import linregress as _lr
-    slope, intercept, _, _, _ = _lr(x.to_numpy(), y.to_numpy())
-    x_line = np.linspace(float(x.min()), float(x.max()), 100)
-    ax.plot(x_line, slope * x_line + intercept, color="black", lw=1.8, alpha=0.85)
-
-    handles = [
-        Line2D([0], [0], marker="o", color="w", label=label_pos,
-               markerfacecolor=pos_color, markeredgecolor="black", markersize=9),
-        Line2D([0], [0], marker="o", color="w", label=label_neg,
-               markerfacecolor=neg_color, markeredgecolor="black", markersize=9),
-    ]
-    ax.legend(handles=handles, loc="best", fontsize=8, frameon=True)
-
-    ax.set_xlabel(xlabel, fontsize=11)
-    ax.set_ylabel(ylabel, fontsize=11)
-    subtitle = f"Spearman ρ = {rho:.2f}  {format_pval(float(pval))}  (n = {int(mask.sum())})"
-    ax.set_title(f"{title}\n{subtitle}" if title else subtitle, fontsize=11)
-    ax.set_box_aspect(1)
-
-    fig.tight_layout()
-    fig.savefig(f"{name}.pdf", bbox_inches="tight")
-    plt.close(fig)
-
-
-def marker_gene_clustermap(
-    expr_df: pd.DataFrame,
-    genes: Sequence[str],
-    name: str,
-    *,
-    phenotype: Optional[pd.Series] = None,
-    phenotype_colors: Optional[Dict[str, str]] = None,
-    title: str = "",
-    value_label: str = r"log$_2$(CPM+1)",
-) -> None:
-    """Clustered marker-gene heatmap (samples clustered, genes in supplied order).
-
-    ``expr_df`` is genes × samples. Genes are drawn in the requested order
-    (no row clustering) while columns are hierarchically clustered. An optional
-    categorical ``phenotype`` (indexed by sample) is rendered as a top color
-    bar. Genes with any missing value across the retained samples are dropped so
-    the linkage is computed on a finite matrix.
-    """
-    _ensure_dir(name)
-    df = expr_df.apply(pd.to_numeric, errors="coerce")
-    ordered = [g for g in genes if g in df.index]
-    if len(ordered) < 3:
-        return
-    df = df.loc[ordered].dropna(axis=0, how="any")
-    if df.shape[0] < 3 or df.shape[1] < 3:
-        return
-
-    col_colors = None
-    legend_handles: List[Line2D] = []
-    if phenotype is not None:
-        pheno = phenotype.reindex(df.columns).astype(str)
-        if phenotype_colors is None:
-            base = ["#0077BB", "#CC3311", "#009988", "#EE7733", "#AA3377"]
-            uniq = [u for u in sorted(pheno.dropna().unique())]
-            phenotype_colors = {u: base[i % len(base)] for i, u in enumerate(uniq)}
-        col_colors = pheno.map(phenotype_colors).fillna("#DDDDDD")
-        legend_handles = [
-            Line2D([0], [0], marker="s", color="w", label=lab,
-                   markerfacecolor=col, markeredgecolor="black", markersize=9)
-            for lab, col in phenotype_colors.items()
-        ]
-
-    cmap = sns.color_palette("RdBu_r", as_cmap=True)
-    grid = sns.clustermap(
-        df,
-        cmap=cmap,
-        col_colors=col_colors,
-        row_cluster=False,
-        col_cluster=True,
-        linewidths=0.1,
-        linecolor="black",
-        cbar_kws={"label": value_label},
-        figsize=(max(6.0, df.shape[1] * 0.5 + 2.0), max(4.0, df.shape[0] * 0.4 + 2.0)),
-    )
-    grid.ax_heatmap.set_xlabel("")
-    grid.ax_heatmap.set_ylabel("")
-    if legend_handles:
-        grid.ax_heatmap.legend(
-            handles=legend_handles, title="Phenotype",
-            bbox_to_anchor=(1.28, 1.0), loc="upper left", fontsize=8,
-        )
-    if title:
-        grid.fig.suptitle(title, y=1.02, fontsize=12)
-    grid.savefig(f"{name}.pdf", bbox_inches="tight")
-    plt.close(grid.fig)
 
 
 # ---------------------------------------------------------------------------
@@ -3224,91 +3123,6 @@ def roc_gene_calling(
 # ---------------------------------------------------------------------------
 # Risk coverage curve (coverage vs PPV / FPR for gene on/off calling)
 # ---------------------------------------------------------------------------
-
-
-def risk_coverage_plot(
-    coverage_data: Dict[str, Dict[str, np.ndarray]],
-    name: str,
-    *,
-    title: str = "Risk Coverage — Gene On/Off Calling",
-    model_order: Sequence[str] = (),
-    proteus_models: Sequence[str] = (),
-) -> None:
-    """Combined coverage-vs-PPV and coverage-vs-FPR plot.
-
-    Parameters
-    ----------
-    coverage_data : dict
-        ``{model_name: {"coverage": array, "ppv": array, "fpr": array}}``.
-        Proteus models have many points (smooth sweep); comparators have
-        a single point at coverage=1.0.
-    name : str
-        Output path (without .pdf extension).
-    title : str
-        Plot title.
-    model_order : sequence[str]
-        Preferred plotting order.
-    proteus_models : sequence[str]
-        Model names that should be drawn as smooth lines (others as points).
-    """
-    _ensure_dir(name)
-    cmap = _bench_color_map(model_order)
-
-    fig, (ax_ppv, ax_fpr) = plt.subplots(1, 2, figsize=(14, 6))
-
-    ordered = [m for m in model_order if m in coverage_data]
-    remaining = sorted(set(coverage_data) - set(ordered))
-    ordered.extend(remaining)
-
-    for model in ordered:
-        d = coverage_data[model]
-        cov = np.asarray(d["coverage"], dtype=np.float64)
-        ppv = np.asarray(d["ppv"], dtype=np.float64)
-        fpr = np.asarray(d["fpr"], dtype=np.float64)
-        order_idx = np.argsort(cov)
-        cov = cov[order_idx]
-        ppv = ppv[order_idx]
-        fpr = fpr[order_idx]
-        color = cmap.get(model, "#888888")
-        is_proteus = model in proteus_models
-        ppv_auc = d.get("ppv_auc", float("nan"))
-        fpr_auc = d.get("fpr_auc", float("nan"))
-
-        ppv_label = model
-        fpr_label = model
-        if is_proteus and np.isfinite(ppv_auc):
-            ppv_label = f"{model} (AUC={ppv_auc:.3f})"
-        if is_proteus and np.isfinite(fpr_auc):
-            fpr_label = f"{model} (AUC={fpr_auc:.3f})"
-
-        if is_proteus and len(cov) > 1:
-            lw = 2.5
-            ax_ppv.plot(cov, ppv, color=color, lw=lw, label=ppv_label, zorder=2)
-            ax_fpr.plot(cov, fpr, color=color, lw=lw, label=fpr_label, zorder=2)
-        else:
-            # Single-point comparator at 100% coverage
-            ms = 10
-            ax_ppv.scatter(cov, ppv, color=color, s=ms**2,
-                           edgecolors="black", linewidths=0.5,
-                           marker="o", label=ppv_label, zorder=3)
-            ax_fpr.scatter(cov, fpr, color=color, s=ms**2,
-                           edgecolors="black", linewidths=0.5,
-                           marker="o", label=fpr_label, zorder=3)
-
-    for ax, ylabel, ax_title in [
-        (ax_ppv, "PPV (Precision)", f"{title} — PPV"),
-        (ax_fpr, "FPR", f"{title} — FPR"),
-    ]:
-        ax.set_xlabel("Coverage (fraction retained)", fontsize=11)
-        ax.set_ylabel(ylabel, fontsize=11)
-        ax.set_xlim([-0.02, 1.05])
-        ax.set_ylim([-0.02, 1.05])
-        ax.set_title(ax_title, fontsize=11, fontweight="bold")
-        ax.legend(loc="best", fontsize=8, framealpha=0.9)
-        ax.grid(True, alpha=0.2)
-
-    fig.tight_layout()
-    fig.savefig(f"{name}.pdf", bbox_inches="tight")
 
 
 def _confidence_threshold_plot(
@@ -3453,250 +3267,6 @@ def inactive_confidence_threshold_plot(
 # On/off confusion summary table (3-way: ON / OFF / INDETERMINATE)
 # ---------------------------------------------------------------------------
 
-def onoff_confusion_summary_plot(
-    confusion_data: Dict[str, Dict[str, Any]],
-    name: str,
-    *,
-    title: str = "On/Off Gene Calling — Confusion Summary",
-    model_order: Sequence[str] = (),
-) -> None:
-    """Render selective-prediction composition and quality metrics.
-
-    The figure has two side-by-side panels:
-
-     1. **Paired horizontal stacked bars** — model call partition and the
-         corresponding truth ON/OFF composition.
-     2. **Dot plot** — PPV, NPV, sensitivity, specificity, and coverage
-         for each model.
-
-    Parameters
-    ----------
-    confusion_data : dict
-        ``{model_name: confusion_dict}`` where each value is the dict
-        returned by ``compute_onoff_confusion()``.
-    name : str
-        Output path stem (without .pdf).
-    title : str
-        Figure title.
-    model_order : sequence[str]
-        Preferred ordering for the model rows.
-    """
-    _ensure_dir(name)
-    tie_break_order = {model: idx for idx, model in enumerate(model_order)}
-    rows: List[Dict[str, Any]] = []
-    for model_name, summary in confusion_data.items():
-        n_total = summary.get("n_total", 0)
-        if n_total == 0:
-            continue
-        fnr_value = summary.get("fnr", float("nan"))
-        if np.isfinite(fnr_value):
-            sensitivity_value = 1.0 - float(fnr_value)
-        else:
-            sensitivity_value = summary.get("sensitivity", float("nan"))
-        rows.append(
-            {
-                "model": model_name,
-                "display_label": _bench_display_label(model_name),
-                "n_total": n_total,
-                "frac_on": summary.get("n_on", 0) / n_total,
-                "frac_off": summary.get("n_off", 0) / n_total,
-                "frac_withheld": summary.get("n_indet", 0) / n_total,
-                "frac_truth_on": summary.get("n_truth_on", 0) / n_total,
-                "frac_truth_off": summary.get("n_truth_off", 0) / n_total,
-                "ppv": summary.get("ppv", float("nan")),
-                "npv": summary.get("npv", float("nan")),
-                "sensitivity": sensitivity_value,
-                "fpr": summary.get("fpr", float("nan")),
-                "specificity": (1.0 - summary.get("fpr", float("nan")))
-                if np.isfinite(summary.get("fpr", float("nan"))) else float("nan"),
-                "coverage": summary.get("coverage", float("nan")),
-                "tie_break": tie_break_order.get(model_name, len(tie_break_order)),
-            }
-        )
-
-    if not rows:
-        return
-
-    rows.sort(
-        key=lambda row: (
-            row["tie_break"],
-            row["display_label"],
-        )
-    )
-
-    n_models = len(rows)
-    fig, ax_comp = plt.subplots(
-        ncols=1,
-        figsize=(9.0, max(3.8, 0.58 * n_models + 1.9)),
-    )
-
-    y_truth = np.array([0.0], dtype=np.float64)
-    y_calls = np.arange(1, n_models + 1, dtype=np.float64)
-    bar_height = 0.52
-    withheld_edge = "#8E8E8E"
-
-    frac_on = np.array([row["frac_on"] for row in rows], dtype=np.float64)
-    frac_off = np.array([row["frac_off"] for row in rows], dtype=np.float64)
-    frac_withheld = np.array([row["frac_withheld"] for row in rows], dtype=np.float64)
-
-    total_truth_on = float(sum(row["frac_truth_on"] * row["n_total"] for row in rows))
-    total_truth_off = float(sum(row["frac_truth_off"] * row["n_total"] for row in rows))
-    truth_den = max(total_truth_on + total_truth_off, 1e-12)
-    frac_truth_on = total_truth_on / truth_den
-    frac_truth_off = total_truth_off / truth_den
-
-    # One shared Truth row (top, fully saturated) followed by per-model calls.
-    ax_comp.barh(
-        y_truth,
-        [frac_truth_on],
-        height=bar_height,
-        color=_ONOFF_COLOR,
-        edgecolor="white",
-        linewidth=0.8,
-        label="Truth ON",
-    )
-    ax_comp.barh(
-        y_truth,
-        [frac_truth_off],
-        left=[frac_truth_on],
-        height=bar_height,
-        color=_ONOFF_OFF_COLOR,
-        edgecolor="white",
-        linewidth=0.8,
-        label="Truth OFF",
-    )
-
-    ax_comp.barh(
-        y_calls,
-        frac_on,
-        height=bar_height,
-        color=_ONOFF_COLOR,
-        edgecolor="white",
-        linewidth=0.8,
-        label="Calls ON (confident)",
-    )
-    ax_comp.barh(
-        y_calls,
-        frac_off,
-        left=frac_on,
-        height=bar_height,
-        color=_ONOFF_OFF_COLOR,
-        edgecolor="white",
-        linewidth=0.8,
-        label="Calls OFF (confident)",
-    )
-    ax_comp.barh(
-        y_calls,
-        frac_withheld,
-        left=frac_on + frac_off,
-        height=bar_height,
-        color=_WITHHELD_COLOR,
-        edgecolor=withheld_edge,
-        linewidth=0.8,
-        hatch="//",
-        alpha=0.95,
-        label="Withheld",
-    )
-
-    def _segment_label(
-        ax: plt.Axes,
-        x_left: float,
-        width: float,
-        y_pos: float,
-        label: str,
-        fill_key: str,
-        always_show: bool = False,
-    ) -> None:
-        if not always_show and width < 0.1:
-            return
-        if fill_key == "withheld":
-            text_color = "#4F4F4F" if width >= 0.18 else "black"
-            stroke_color = "white"
-        else:
-            text_color = "white" if width >= 0.18 else "black"
-            stroke_color = "black" if text_color == "white" else "white"
-        text = ax.text(
-            x_left + width / 2.0,
-            y_pos,
-            label,
-            ha="center",
-            va="center",
-            fontsize=8,
-            color=text_color,
-            fontweight="bold",
-            linespacing=0.95,
-        )
-        text.set_path_effects([PathEffects.withStroke(linewidth=1.4, foreground=stroke_color, alpha=0.35)])
-
-    _segment_label(ax_comp, 0.0, frac_truth_on, float(y_truth[0]), f"ON\n{frac_truth_on:.0%}", "on", always_show=True)
-    _segment_label(ax_comp, frac_truth_on, frac_truth_off, float(y_truth[0]), f"OFF\n{frac_truth_off:.0%}", "off", always_show=True)
-
-    for idx, row in enumerate(rows):
-        _segment_label(ax_comp, 0.0, row["frac_on"], y_calls[idx], f"ON\n{row['frac_on']:.0%}", "on")
-        _segment_label(ax_comp, row["frac_on"], row["frac_off"], y_calls[idx], f"OFF\n{row['frac_off']:.0%}", "off")
-        if row["frac_withheld"] > 0.0:
-            _segment_label(
-                ax_comp,
-                row["frac_on"] + row["frac_off"],
-                row["frac_withheld"],
-                y_calls[idx],
-                f"Withheld\n{row['frac_withheld']:.0%}",
-                "withheld",
-            )
-
-    ax_comp.set_yticks(np.concatenate([y_truth, y_calls]))
-    ax_comp.set_yticklabels(["Truth", *[row["display_label"] for row in rows]], fontsize=10)
-    ax_comp.invert_yaxis()
-    ax_comp.set_xlim(0.0, 1.0)
-    _set_explicit_ticks(ax_comp, x_ticks=np.linspace(0.0, 1.0, 5))
-    ax_comp.set_xlabel("Fraction of gene-sample pairs", fontsize=11)
-    ax_comp.set_title("Truth and call composition", fontsize=11, fontweight="bold")
-    ax_comp.grid(True, axis="x", alpha=0.2)
-
-    legend_handles = [
-        mpl.patches.Patch(facecolor=_ONOFF_COLOR, edgecolor="white", label="ON"),
-        mpl.patches.Patch(facecolor=_ONOFF_OFF_COLOR, edgecolor="white", label="OFF"),
-        mpl.patches.Patch(facecolor=_WITHHELD_COLOR, edgecolor=withheld_edge, hatch="//", label="Withheld"),
-    ]
-    ax_comp.legend(
-        handles=legend_handles,
-        loc="upper left",
-        bbox_to_anchor=(1.01, 1.0),
-        fontsize=8.5,
-        frameon=False,
-    )
-
-    def _fmt_metric(value: Any) -> str:
-        return f"{float(value):.3f}" if np.isfinite(value) else "NA"
-
-    metrics_caption_lines = ["Calls metrics (confident calls):"]
-    for row in rows:
-        metrics_caption_lines.append(
-            (
-                f"{row['display_label']}: "
-                f"PPV={_fmt_metric(row['ppv'])}, "
-                f"NPV={_fmt_metric(row['npv'])}, "
-                f"Sensitivity={_fmt_metric(row['sensitivity'])}, "
-                f"Specificity={_fmt_metric(row['specificity'])}, "
-                f"Coverage={_fmt_metric(row['coverage'])}"
-            )
-        )
-
-    fig.suptitle(title, fontsize=13, fontweight="bold", y=0.99)
-    bottom_pad = min(0.62, 0.20 + 0.04 * len(rows))
-    fig.subplots_adjust(bottom=bottom_pad, right=0.83, top=0.92)
-    fig.text(
-        0.01,
-        0.02,
-        "\n".join(metrics_caption_lines),
-        ha="left",
-        va="bottom",
-        fontsize=8,
-    )
-    fig.savefig(f"{name}.pdf", bbox_inches="tight")
-    plt.close(fig)
-
-
 def benchmark_patient_onoff_confusion_plot(
     confusion_table: pd.DataFrame,
     name: str,
@@ -3705,11 +3275,11 @@ def benchmark_patient_onoff_confusion_plot(
     model_order: Sequence[str],
     cohort_order: Sequence[str] = ("CRPC-WCDT", "BLCA-RA"),
 ) -> None:
-    """Benchmarking_Patient ON/OFF confusion plot with pooled cohorts.
+    """Benchmarking_Patient ON/OFF confusion plot, one bar per cohort in every row.
 
     Layout:
-      - Left: one Truth row + model rows, each with two cohort bars
-        (CRPC-WCDT solid, BLCA-RA hatched).
+      - Left: one Truth row + model rows, each with a bar per cohort (the
+        first solid, the second hatched); a single cohort gives one plain bar.
       - Right: per model/cohort thin horizontal metric bars for
         PPV/NPV/Sensitivity/Specificity/Coverage.
 
@@ -3758,11 +3328,11 @@ def benchmark_patient_onoff_confusion_plot(
     row_labels = ["RNA-Seq (Ground Truth)", *[_display_model_label(model_name) for model_name in ordered_models]]
     row_y = np.arange(len(row_keys), dtype=np.float64)
 
-    cohort_offsets = {
-        str(cohort_order[0]): -0.16,
-        str(cohort_order[1]): 0.16,
-    }
-    call_bar_height = 0.28
+    cohort_order = [str(cohort_name) for cohort_name in cohort_order]
+    paired_cohorts = len(cohort_order) > 1
+    cohort_offsets = dict(zip(cohort_order, np.linspace(-0.16, 0.16, len(cohort_order)) if paired_cohorts else [0.0]))
+    cohort_hatches = {cohort_name: "" if index == 0 else "///" for index, cohort_name in enumerate(cohort_order)}
+    call_bar_height = 0.28 if paired_cohorts else 0.56
 
     metric_specs = [
         ("PPV", "ppv", "#008080"),
@@ -3840,7 +3410,7 @@ def benchmark_patient_onoff_confusion_plot(
                 base_color = cmap.get(row_key, "#777777")
 
             off_color = _lighten(base_color, factor=0.45)
-            cohort_hatch = "" if cohort_name == "CRPC-WCDT" else "///"
+            cohort_hatch = cohort_hatches[cohort_name]
 
             ax_left.barh(
                 y_center,
@@ -3864,7 +3434,7 @@ def benchmark_patient_onoff_confusion_plot(
                 zorder=2,
             )
             if frac_withheld > 0.0:
-                withh_hatch = "xx" if cohort_name == "CRPC-WCDT" else "///xx"
+                withh_hatch = f"{cohort_hatch}xx"
                 ax_left.barh(
                     y_center,
                     frac_withheld,
@@ -3905,7 +3475,7 @@ def benchmark_patient_onoff_confusion_plot(
                 if not np.isfinite(metric_value):
                     continue
                 model_color = cmap.get(model_name, "#777777")
-                cohort_hatch = "" if str(cohort_name) == str(cohort_order[0]) else "///"
+                cohort_hatch = cohort_hatches[cohort_name]
                 ax_right.bar(
                     x_position,
                     float(metric_value),
@@ -3941,9 +3511,12 @@ def benchmark_patient_onoff_confusion_plot(
     ax_right.set_box_aspect(0.5)
 
     cohort_handles = [
-        mpl.patches.Patch(facecolor="#666666", edgecolor="white", label="CRPC-WCDT (solid)"),
-        mpl.patches.Patch(facecolor="#666666", edgecolor="white", hatch="///", label="BLCA-RA (hatched)"),
-    ]
+        mpl.patches.Patch(
+            facecolor="#666666", edgecolor="white", hatch=cohort_hatches[cohort_name],
+            label=f"{cohort_name} ({'hatched' if cohort_hatches[cohort_name] else 'solid'})",
+        )
+        for cohort_name in cohort_order
+    ] if paired_cohorts else []
     model_handles = [
         mpl.patches.Patch(facecolor=cmap.get(model_name, "#777777"), edgecolor="white", label=_display_model_label(model_name))
         for model_name in plot_models
@@ -4114,3 +3687,345 @@ def ci_width_vs_absolute_residual_scatter(
     fig.savefig(f"{name}.pdf", bbox_inches="tight")
     plt.close(fig)
 
+
+# ---------------------------------------------------------------------------
+# Estimates with intervals, paired trajectories, forests and coverage curves
+#
+# Each function below writes ``<name>.pdf`` beside ``<name>.tsv`` holding
+# exactly the numbers drawn. Cohort markers follow the benchmark panels:
+# circles for CRPC-WCDT, diamonds for BLCA-RA.
+# ---------------------------------------------------------------------------
+
+COHORT_MARKERS: Dict[str, str] = {"CRPC-WCDT": "o", "BLCA-RA": "D", "PHS": "s", "CUP": "^"}
+_FALLBACK_MARKERS = ("o", "D", "s", "^", "v", "P", "X", "<", ">", "h")
+
+
+def _save_with_table(fig: plt.Figure, table: pd.DataFrame, name: str) -> None:
+    _ensure_dir(name)
+    table.to_csv(f"{name}.tsv", sep="\t", index=False, na_rep="NA")
+    fig.savefig(f"{name}.pdf", bbox_inches="tight")
+    plt.close(fig)
+
+
+def _draw_intervals(ax: plt.Axes, positions: np.ndarray, low: np.ndarray, high: np.ndarray, colour: str, horizontal: bool = False) -> None:
+    """Intervals drawn from their own bounds, with end caps.
+
+    A percentile bootstrap interval need not contain the point estimate (the
+    resampled statistic can be biased in small cohorts), so it is not drawn
+    as an offset from the marker.
+    """
+    if horizontal:
+        ax.hlines(positions, low, high, color=colour, linewidth=1.3, zorder=3)
+        ax.scatter(np.r_[low, high], np.r_[positions, positions], marker="|", s=40, color=colour, linewidth=1.3, zorder=3)
+    else:
+        ax.vlines(positions, low, high, color=colour, linewidth=1.3, zorder=3)
+        ax.scatter(np.r_[positions, positions], np.r_[low, high], marker="_", s=40, color=colour, linewidth=1.3, zorder=3)
+
+
+def _series_style(series_order: Sequence[str], colors: Optional[Mapping[str, str]]) -> Dict[str, Dict[str, str]]:
+    method_colors = _bench_color_map(list(series_order))
+    style = {}
+    for index, series in enumerate(series_order):
+        if colors is not None and series in colors:
+            color = colors[series]
+        elif series in COHORT_MARKERS:
+            color = _color(series)
+        else:
+            color = method_colors[series]
+        style[series] = {"color": color, "marker": COHORT_MARKERS.get(series, _FALLBACK_MARKERS[index % len(_FALLBACK_MARKERS)])}
+    return style
+
+
+def interval_points(
+    table: pd.DataFrame,
+    name: str,
+    *,
+    x: str,
+    series: str,
+    x_order: Sequence[object],
+    series_order: Sequence[str],
+    ylabel: str,
+    facet: Optional[str] = None,
+    facet_order: Optional[Sequence[object]] = None,
+    x_labels: Optional[Mapping[object, str]] = None,
+    facet_x_order: Optional[Mapping[object, Sequence[object]]] = None,
+    xlabel: str = "",
+    title: str = "",
+    reference: Optional[float] = None,
+    connect: bool = True,
+    colors: Optional[Mapping[str, str]] = None,
+    annotate: Optional[str] = None,
+    tick_rotation: float = 0.0,
+) -> None:
+    """Point estimates with 95% intervals over ordered categories, one strip per facet.
+
+    Categories are placed at fixed positions and a series is connected only
+    between neighbouring categories that both hold an estimate, so an absent
+    condition leaves a visible gap and nothing is interpolated across it.
+    ``table`` needs ``estimate``, ``ci_low`` and ``ci_high``; ``annotate``
+    names a column printed under each category (for example the unit count);
+    ``tick_rotation`` tilts category labels too long to sit side by side.
+    """
+    facets = [None] if facet is None else list(facet_order if facet_order is not None else pd.unique(table[facet]))
+    orders = [list(facet_x_order[value]) if facet_x_order is not None and value in facet_x_order else list(x_order) for value in facets]
+    widths = [max(len(order), 1) for order in orders]
+    fig, axes = plt.subplots(
+        1, len(facets), figsize=(1.9 + 1.05 * sum(widths), 4.6), sharey=True, squeeze=False,
+        gridspec_kw={"width_ratios": widths, "wspace": 0.08},
+    )
+    style = _series_style(series_order, colors)
+    for ax, facet_value, order in zip(axes[0], facets, orders):
+        panel = table if facet is None else table.loc[table[facet] == facet_value]
+        _interval_panel(
+            ax, panel, name, x=x, order=order, series=series, series_order=series_order, style=style, connect=connect,
+            reference=reference, x_labels=x_labels, annotate=annotate, tick_rotation=tick_rotation,
+        )
+        if facet is not None:
+            ax.set_title(str(facet_value), fontsize=10)
+    axes[0][0].set_ylabel(ylabel)
+    if xlabel:
+        fig.supxlabel(xlabel, fontsize=11, y=-0.02)
+    _figure_legend(fig, axes.ravel())
+    if title:
+        fig.suptitle(title, fontsize=12, fontweight="bold")
+    _save_with_table(fig, table, name)
+
+
+def _interval_panel(
+    ax: plt.Axes, panel: pd.DataFrame, name: str, *, x: str, order: Sequence[object], series: str, series_order: Sequence[str],
+    style: Mapping[str, Mapping[str, str]], connect: bool, reference: Optional[float], x_labels: Optional[Mapping[object, str]] = None,
+    annotate: Optional[str] = None, tick_fontsize: float = 9, tick_rotation: float = 0.0,
+) -> None:
+    """One axis of estimates with intervals over ordered categories, the series dodged within a category."""
+    dodge = np.linspace(-0.18, 0.18, len(series_order)) if len(series_order) > 1 else np.zeros(1)
+    for offset, name_of_series in zip(dodge, series_order):
+        rows = panel.loc[panel[series] == name_of_series].set_index(x)
+        if rows.index.duplicated().any():
+            raise ValueError(f"{name}: {name_of_series} has more than one estimate per {x}; filter the table to one metric and method.")
+        rows = rows.reindex(order)
+        positions = np.arange(len(order)) + offset
+        estimate = rows["estimate"].to_numpy(dtype=float)
+        present = np.isfinite(estimate)
+        if not present.any():
+            continue
+        low = np.where(np.isfinite(rows["ci_low"].to_numpy(dtype=float)), rows["ci_low"].to_numpy(dtype=float), estimate)
+        high = np.where(np.isfinite(rows["ci_high"].to_numpy(dtype=float)), rows["ci_high"].to_numpy(dtype=float), estimate)
+        look = style[name_of_series]
+        _draw_intervals(ax, positions[present], low[present], high[present], look["color"])
+        ax.plot(
+            positions[present], estimate[present], look["marker"], color=look["color"], markeredgecolor=_darken(look["color"]),
+            markersize=7, linestyle="none", label=name_of_series, zorder=4,
+        )
+        if connect:
+            ax.plot(positions, np.where(present, estimate, np.nan), color=look["color"], linewidth=1.2, zorder=2)
+    if reference is not None:
+        ax.axhline(reference, color="#888888", linestyle="--", linewidth=1.0, zorder=1)
+    ax.set_xticks(np.arange(len(order)))
+    labels = [str(x_labels.get(value, value)) if x_labels is not None else str(value) for value in order]
+    if annotate is not None:
+        counts = panel.drop_duplicates(x).set_index(x)[annotate].reindex(order)
+        labels = [f"{label}\nn={int(count)}" if pd.notna(count) else f"{label}\nabsent" for label, count in zip(labels, counts)]
+    ax.set_xticklabels(
+        labels, fontsize=tick_fontsize, rotation=tick_rotation, ha="right" if tick_rotation else "center",
+        rotation_mode="anchor" if tick_rotation else "default",
+    )
+    ax.set_xlim(-0.6, len(order) - 0.4)
+    ax.grid(True, axis="y", alpha=0.3)
+
+
+def _figure_legend(fig: plt.Figure, axes: Iterable[plt.Axes]) -> None:
+    """One legend for the figure, holding each label once in the order the axes introduce them."""
+    handles: List[object] = []
+    labels: List[str] = []
+    for ax in axes:
+        for handle, label in zip(*ax.get_legend_handles_labels()):
+            if label not in labels:
+                handles.append(handle)
+                labels.append(label)
+    fig.legend(handles, labels, fontsize=9, frameon=False)
+
+
+def interval_grid(
+    table: pd.DataFrame,
+    name: str,
+    *,
+    row: str,
+    row_order: Sequence[object],
+    column: str,
+    column_order: Sequence[object],
+    x: str,
+    row_x_order: Mapping[object, Sequence[object]],
+    series: str,
+    series_order: Sequence[str],
+    column_references: Optional[Mapping[object, float]] = None,
+    title: str = "",
+) -> None:
+    """Point estimates with 95% intervals on a grid: one row per ``row`` value, one column per ``column`` value.
+
+    The row value labels the x-axis of its panels (its categories are those
+    of ``row_x_order``); the column value labels the y-axis, which is shared
+    down a column so that rows can be compared. ``table`` needs ``estimate``,
+    ``ci_low`` and ``ci_high``.
+    """
+    width = max(len(row_x_order[value]) for value in row_order)
+    fig, axes = plt.subplots(
+        len(row_order), len(column_order), figsize=(1.6 + 0.62 * width * len(column_order), 0.6 + 2.35 * len(row_order)),
+        sharey="col", squeeze=False, gridspec_kw={"wspace": 0.22, "hspace": 0.55},
+    )
+    style = _series_style(series_order, None)
+    references = column_references or {}
+    for row_axes, row_value in zip(axes, row_order):
+        for ax, column_value in zip(row_axes, column_order):
+            panel = table.loc[(table[row] == row_value) & (table[column] == column_value)]
+            _interval_panel(
+                ax, panel, name, x=x, order=list(row_x_order[row_value]), series=series, series_order=series_order, style=style,
+                connect=True, reference=references.get(column_value), tick_fontsize=8,
+            )
+            ax.set_xlabel(str(row_value), fontsize=9)
+            ax.set_ylabel(str(column_value), fontsize=9)
+            ax.tick_params(axis="y", labelsize=8, labelleft=True)
+    _figure_legend(fig, axes.ravel())
+    if title:
+        fig.suptitle(title, fontsize=12, fontweight="bold", y=0.905)
+    _save_with_table(fig, table, name)
+
+
+def interval_forest(
+    table: pd.DataFrame, name: str, *, label: str, xlabel: str, annotation: Optional[str] = None,
+    reference: Optional[float] = 0.5, xlim: Optional[Sequence[float]] = None, title: str = "", color: str = "#1F78B4",
+) -> None:
+    """Horizontal estimates with 95% intervals, one row per label, with an optional text column of counts.
+
+    Rows without an estimate (for example a marker with one observed class)
+    are listed with their annotation and no point.
+    """
+    rows = table.reset_index(drop=True)
+    fig, ax = plt.subplots(figsize=(7.2, 0.5 * max(len(rows), 1) + 1.6))
+    y_positions = np.arange(len(rows))[::-1]
+    for y, (_, row) in zip(y_positions, rows.iterrows()):
+        if pd.notna(row["estimate"]):
+            estimate = float(row["estimate"])
+            low = float(row["ci_low"]) if pd.notna(row["ci_low"]) else estimate
+            high = float(row["ci_high"]) if pd.notna(row["ci_high"]) else estimate
+            _draw_intervals(ax, np.array([float(y)]), np.array([low]), np.array([high]), color, horizontal=True)
+            ax.plot(estimate, float(y), "o", color=color, markeredgecolor=_darken(color), markersize=7, zorder=4)
+        if annotation is not None:
+            ax.text(1.02, y, str(row[annotation]), transform=ax.get_yaxis_transform(), va="center", fontsize=8)
+    if reference is not None:
+        ax.axvline(reference, color="#888888", linestyle="--", linewidth=1.0)
+    ax.set_yticks(y_positions)
+    ax.set_yticklabels(rows[label].astype(str), fontsize=9)
+    ax.set_ylim(-0.7, len(rows) - 0.3)
+    if xlim is not None:
+        ax.set_xlim(*xlim)
+    ax.set_xlabel(xlabel)
+    ax.grid(True, axis="x", alpha=0.3)
+    if title:
+        ax.set_title(title, fontsize=12, fontweight="bold")
+    _save_with_table(fig, table, name)
+
+
+def panel_size_curves(
+    table: pd.DataFrame, name: str, *, facet: str, facet_order: Sequence[str], series: str, series_order: Sequence[str],
+    panel_order: Sequence[str], ylabel: str, title: str = "",
+) -> None:
+    """A score's agreement with its full-panel reference against panel size, one strip per condition.
+
+    ``table`` needs ``panel``, ``estimate`` and the band ``band_low`` /
+    ``band_high``: the spread over the gene sets scored, which is not a
+    confidence interval of the line.
+    """
+    positions = {panel: index for index, panel in enumerate(panel_order)}
+    colours = dict(zip(series_order, ("#8F8F8F", "#1F78B4", "#D95F02")))
+    fig, axes = plt.subplots(1, len(facet_order), figsize=(3.3 * len(facet_order) + 0.8, 4.4), sharey=True, squeeze=False)
+    for ax, facet_value in zip(axes[0], facet_order):
+        panel = table.loc[table[facet] == facet_value]
+        for name_of_series in series_order:
+            rows = panel.loc[panel[series] == name_of_series].set_index("panel").reindex(panel_order)
+            x = np.array([positions[value] for value in panel_order], dtype=float)
+            colour = colours.get(name_of_series, "#555555")
+            ax.fill_between(x, rows["band_low"].to_numpy(dtype=float), rows["band_high"].to_numpy(dtype=float), color=colour, alpha=0.18, linewidth=0)
+            ax.plot(x, rows["estimate"].to_numpy(dtype=float), "o-", color=colour, markeredgecolor=_darken(colour), markersize=6, linewidth=1.2, label=name_of_series, zorder=4)
+        ax.set_xticks(range(len(panel_order)))
+        ax.set_xticklabels(list(panel_order))
+        ax.set_title(str(facet_value), fontsize=10)
+        ax.grid(True, axis="y", alpha=0.3)
+    axes[0][0].set_ylabel(ylabel)
+    fig.supxlabel("Genes in panel", fontsize=11, y=-0.02)
+    _figure_legend(fig, axes.ravel())
+    if title:
+        fig.suptitle(title, fontsize=12, fontweight="bold")
+    _save_with_table(fig, table, name)
+
+
+def benchmark_condition_panels(
+    table: pd.DataFrame,
+    name: str,
+    *,
+    facet: str,
+    facet_order: Sequence[object],
+    model_order: Sequence[str],
+    cohort_order: Sequence[str],
+    size_by: str,
+    size_order: Sequence[object],
+    ylabel: str,
+    facet_titles: Optional[Mapping[object, str]] = None,
+    size_title: str = "",
+    reference: Optional[float] = None,
+    title: str = "",
+) -> None:
+    """Models compared within panels, each model and cohort a vertical of markers sized by a third condition.
+
+    One strip per ``facet`` value; within it models are placed along the x
+    axis in their benchmark colours, cohorts sit side by side with their own
+    marker, and the values of ``size_by`` share that vertical, the first of
+    ``size_order`` drawn largest. ``table`` needs ``model``, ``cohort``,
+    ``estimate``, ``ci_low`` and ``ci_high``; a condition without an estimate
+    is simply absent.
+    """
+    colours = _bench_color_map(list(model_order))
+    sizes = dict(zip(size_order, np.linspace(9.5, 4.0, len(size_order))))
+    cohort_offsets = dict(zip(cohort_order, np.linspace(-0.2, 0.2, len(cohort_order)) if len(cohort_order) > 1 else [0.0]))
+    # The markers of one vertical are spread just enough for their intervals to be told apart.
+    size_offsets = dict(zip(size_order, np.linspace(-0.06, 0.06, len(size_order)) if len(size_order) > 1 else [0.0]))
+    fig, axes = plt.subplots(1, len(facet_order), figsize=(1.6 + (0.9 * len(model_order) + 0.6) * len(facet_order), 4.8), sharey=True, squeeze=False)
+    for ax, facet_value in zip(axes[0], facet_order):
+        panel = table.loc[table[facet] == facet_value]
+        for position, model in enumerate(model_order):
+            for cohort in cohort_order:
+                rows = panel.loc[(panel["model"] == model) & (panel["cohort"] == cohort)].set_index(size_by)
+                if rows.index.duplicated().any():
+                    raise ValueError(f"{name}: {model} in {cohort} has more than one estimate per {size_by} in {facet_value}.")
+                for size_value in size_order:
+                    if size_value not in rows.index or not np.isfinite(rows.loc[size_value, "estimate"]):
+                        continue
+                    x = np.array([position + cohort_offsets[cohort] + size_offsets[size_value]])
+                    row = rows.loc[size_value]
+                    low = row["ci_low"] if np.isfinite(row["ci_low"]) else row["estimate"]
+                    high = row["ci_high"] if np.isfinite(row["ci_high"]) else row["estimate"]
+                    _draw_intervals(ax, x, np.array([low]), np.array([high]), colours[model])
+                    ax.plot(
+                        x, [row["estimate"]], COHORT_MARKERS.get(cohort, "o"), color=colours[model], markeredgecolor=_darken(colours[model]),
+                        markersize=sizes[size_value], linestyle="none", alpha=0.9, zorder=4,
+                    )
+        if reference is not None:
+            ax.axhline(reference, color="#888888", linestyle="--", linewidth=1.0, zorder=1)
+        ax.set_xticks(np.arange(len(model_order)))
+        ax.set_xticklabels(list(model_order), rotation=45, ha="right", fontsize=9)
+        ax.set_xlim(-0.6, len(model_order) - 0.4)
+        ax.grid(True, axis="y", alpha=0.3)
+        ax.set_title(str((facet_titles or {}).get(facet_value, facet_value)), fontsize=10)
+    axes[0][0].set_ylabel(ylabel)
+    handles = [
+        Line2D([], [], marker=COHORT_MARKERS.get(cohort, "o"), color="#666666", markeredgecolor="#333333", linestyle="none", markersize=8, label=cohort)
+        for cohort in cohort_order
+    ] + [
+        Line2D([], [], marker="o", color="#999999", markeredgecolor="#555555", linestyle="none", markersize=sizes[value], label=str(value))
+        for value in size_order
+    ]
+    cohort_legend = fig.legend(handles=handles[:len(cohort_order)], fontsize=9, frameon=False, loc="lower left", bbox_to_anchor=(0.92, 0.55))
+    fig.add_artist(cohort_legend)
+    fig.legend(handles=handles[len(cohort_order):], fontsize=9, frameon=False, title=size_title or None, loc="upper left", bbox_to_anchor=(0.92, 0.5))
+    if title:
+        fig.suptitle(title, fontsize=12, fontweight="bold")
+    _save_with_table(fig, table, name)

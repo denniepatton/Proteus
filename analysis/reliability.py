@@ -92,15 +92,21 @@ Public API
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr, spearmanr
 
-from proteus_constants import K_GAMMA
+from proteus.model import K_GAMMA
 from .analysis_utils import MIN_CORRELATION_N
+
+__all__ = [
+    'compute_gene_features',
+    'ReliabilityModel',
+    'retention_curve',
+]
 
 
 # ── Fisher z-transform ───────────────────────────────────────────────────
@@ -113,11 +119,6 @@ def _fisher_z(r: float) -> float:
     """
     r = np.clip(r, -0.9999, 0.9999)
     return float(np.arctanh(r))
-
-
-def _inv_fisher_z(z: float) -> float:
-    """Inverse Fisher z (= tanh): r = tanh(z)."""
-    return float(np.tanh(z))
 
 
 # ── Constants ────────────────────────────────────────────────────────────

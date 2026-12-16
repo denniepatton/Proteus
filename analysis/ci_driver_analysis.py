@@ -25,8 +25,9 @@ Design notes
 * Gene-level depth is the TSS ``mean-region-depth`` Triton feature; promoter
   GC% and a CpG-island flag are derived from the stored TSS nucleotides over a
   ±500 bp core window.
-* Low-confidence / abstained is defined as ``|AOR| <= 5`` — the fixed
-  downstream ambiguity band used elsewhere in Benchmarking_Patient.
+* Low-confidence / abstained is defined as ``|AOR| <= aor_bound()`` — the
+  run's fixed ambiguity band (``--aor_threshold``) used elsewhere
+  in Benchmarking_Patient.
 """
 
 from __future__ import annotations
@@ -41,14 +42,13 @@ import pandas as pd
 import zarr
 
 from analysis.analysis_utils import mdn_activity_odds_ratio_wide
-from proteus_utils.compile_sample_data import GB_FEATURES, TSS_FEATURES
+from analysis.estimands import aor_bound
+from proteus.data.store import SCALAR_FEATURES, zarr_path_for_sample
+from proteus.paths import resolve_location
 
 __all__ = ["run_ci_driver_analysis"]
 
 
-# Fixed downstream ambiguity band: |AOR| <= 5 marks a low-confidence/abstained
-# call (matches _DOWNSTREAM_FIXED_AOR_ABS_THRESHOLD in run_full_analysis.py).
-_ABSTAIN_AOR_THRESHOLD: float = 5.0
 
 # On/off expression boundary in log2(CPM+1) (matches the analysis on/off
 # threshold used elsewhere). Signed distance = truth_expression - threshold.
@@ -57,10 +57,10 @@ _ON_OFF_THRESHOLD: float = 2.0
 # Number of most-abstained genes to render in the abstention heatmap.
 _DROPOUT_TOP_GENES: int = 800
 
-# TSS depth feature index within the 11 Triton TSS features; gene-body depth
-# index within the identical GB feature set.
-_DEPTH_FEATURE_INDEX: int = TSS_FEATURES.index("mean-region-depth")
-_GB_DEPTH_FEATURE_INDEX: int = GB_FEATURES.index("mean-region-depth")
+# Raw (log1p) region-depth index within the scalar feature set shared by the
+# TSS window and the gene body.
+_DEPTH_FEATURE_INDEX: int = SCALAR_FEATURES.index("mean-region-depth")
+_GB_DEPTH_FEATURE_INDEX: int = _DEPTH_FEATURE_INDEX
 
 # Promoter core window for GC/CpG (±500 bp about the 2000 bp window centre).
 _PROMOTER_CORE_START: int = 500
@@ -146,7 +146,7 @@ def _load_gene_metadata(project_root: Path, genes: List[str]) -> pd.DataFrame:
 
 
 # =====================================================================
-# Training-truth per-gene statistics (identical to Proteus training)
+# Training-truth per-gene statistics
 # =====================================================================
 
 def _zarr_store_is_valid(zpath: str) -> bool:
@@ -169,8 +169,6 @@ def _collect_training_zarr_paths(project_root: Path, zarr_base: str) -> List[str
     """
     import csv
 
-    from proteus_utils.data_helpers import zarr_path_for_sample
-
     training_tsv = project_root / "data" / "TDS_sample-splits.tsv"
     if not training_tsv.exists():
         raise FileNotFoundError(
@@ -186,7 +184,7 @@ def _collect_training_zarr_paths(project_root: Path, zarr_base: str) -> List[str
             if cohort == "PHT":
                 continue
             sample = row["Sample"].strip()
-            zpath = zarr_path_for_sample(sample, cohort, zarr_base)
+            zpath = str(zarr_path_for_sample(sample, cohort, Path(zarr_base)))
             if _zarr_store_is_valid(zpath):
                 valid_paths.append(zpath)
             else:
@@ -216,27 +214,22 @@ def _compute_training_gene_stats(
 ) -> Tuple[Dict[str, float], Dict[str, float]]:
     """Per-gene training variance ("dynamic range") and mean expression.
 
-    Mirrors Proteus training exactly: unclipped variance and mean of
-    ``flat/tumor_exp`` over the TDS training pool with PHT admixtures excluded
-    (PHT samples duplicate their parent-PDX labels and are non-independent).
-
-    Unlike ``collect_zarr_paths`` (which silently skips missing stores), every
-    expected non-PHT training store must be present and valid so the pool is
-    identical to training; missing/partial stores raise a clear error.
+    Population variance and mean of the finite ``flat/tumor_exp`` labels over
+    the TDS training pool with PHT admixtures excluded (PHT samples duplicate
+    their parent-PDX labels and are non-independent); a gene with a single
+    finite label has variance 0. Every expected non-PHT training store must be
+    present and valid; missing/partial stores raise a clear error.
     """
-    from proteus_utils.proteus_utils import (
-        compute_gene_mean_std_from_zarr,
-        compute_gene_variances_unclipped,
-    )
-
-    train_zarr_paths = _collect_training_zarr_paths(project_root, zarr_base)
-    train_variance = compute_gene_variances_unclipped(
-        train_zarr_paths, label_key="flat/tumor_exp"
-    )
-    train_mean, _train_std = compute_gene_mean_std_from_zarr(
-        train_zarr_paths, label_key="flat/tumor_exp"
-    )
-    return train_variance, train_mean
+    frames: List[pd.DataFrame] = []
+    for zpath in _collect_training_zarr_paths(project_root, zarr_base):
+        store = zarr.open(zpath, mode="r")
+        frames.append(pd.DataFrame({
+            "gene": [str(gene) for gene in store["gene_names"][:]],
+            "label": np.asarray(store["flat/tumor_exp"][:], dtype=np.float64),
+        }))
+    labels = pd.concat(frames, ignore_index=True)
+    by_gene = labels[np.isfinite(labels["label"])].groupby("gene")["label"]
+    return by_gene.var(ddof=0).to_dict(), by_gene.mean().to_dict()
 
 
 # =====================================================================
@@ -285,8 +278,6 @@ def _read_cohort_zarr_covariates(
         promoter_feature_variance : Series (genes) mean across-sample var of TSS features
         genebody_feature_variance : Series (genes) mean across-sample var of GB features
     """
-    from proteus_utils.data_helpers import zarr_path_for_sample
-
     depth_columns: Dict[str, pd.Series] = {}
     gbdepth_columns: Dict[str, pd.Series] = {}
     tss_feature_stack: Dict[str, List[np.ndarray]] = {}
@@ -296,7 +287,7 @@ def _read_cohort_zarr_covariates(
     sample_median_depth: Dict[str, float] = {}
 
     for sample in samples:
-        zpath = zarr_path_for_sample(sample, cohort, zarr_base)
+        zpath = str(zarr_path_for_sample(sample, cohort, Path(zarr_base)))
         if not _zarr_store_is_valid(zpath):
             raise FileNotFoundError(
                 f"CIDriverAnalysis requires the held-out Zarr store for "
@@ -435,7 +426,7 @@ def _assemble_long_table(
                 "ci_width": col_ci[valid],
                 "abs_residual": abs_res[valid],
                 "neg_abs_aor": -np.abs(col_a[valid]),
-                "abstain_flag": (np.abs(col_a[valid]) <= _ABSTAIN_AOR_THRESHOLD).astype(float),
+                "abstain_flag": (np.abs(col_a[valid]) <= aor_bound()).astype(float),
                 "gene_depth": col_d[valid],
                 "gb_depth": col_gb[valid],
                 "boundary_distance": col_t[valid] - _ON_OFF_THRESHOLD,
@@ -720,217 +711,6 @@ def _plot_variance_decomposition(
         frameon=False, title="Variance source",
     )
     fig.tight_layout()
-    fig.savefig(out_path, bbox_inches="tight")
-    plt.close(fig)
-
-
-def _plot_sample_diagnostics(
-    sample_stats: pd.DataFrame,
-    out_path: str,
-) -> None:
-    """Sample-level scatter: x=TFx, size=depth, color=cohort, 4 y-axis views."""
-    y_specs = [
-        ("median_ci_width", "median 90% CI width"),
-        ("fraction_abstained", "fraction genes abstained"),
-        ("median_abs_residual", "median |residual|"),
-        ("sample_r2", "sample R² across genes"),
-    ]
-    cohorts = sorted(sample_stats["cohort"].unique())
-    palette = {c: color for c, color in zip(cohorts, ["#0077BB", "#EE7733", "#009988", "#CC3311"])}
-    depth = sample_stats["sample_depth"].to_numpy(dtype=np.float64)
-    finite_depth = depth[np.isfinite(depth)]
-    d_min = float(np.min(finite_depth)) if finite_depth.size else 0.0
-    d_max = float(np.max(finite_depth)) if finite_depth.size else 1.0
-    d_range = (d_max - d_min) or 1.0
-
-    fig, axes = plt.subplots(1, 4, figsize=(19, 4.5))
-    for ax, (col, ylabel) in zip(axes, y_specs):
-        for cohort in cohorts:
-            sub = sample_stats[sample_stats["cohort"] == cohort]
-            sizes = 40 + 220 * (
-                (sub["sample_depth"].to_numpy(dtype=np.float64) - d_min) / d_range
-            )
-            sizes = np.where(np.isfinite(sizes), sizes, 60)
-            ax.scatter(
-                sub["tfx"], sub[col], s=sizes, alpha=0.75,
-                color=palette[cohort], edgecolor="black", linewidth=0.4,
-                label=cohort,
-            )
-        ax.set_xlabel("Tumor fraction (TFx)")
-        ax.set_ylabel(ylabel)
-        ax.grid(True, alpha=0.15)
-    axes[0].legend(title="Cohort", fontsize=8)
-    fig.suptitle("CIDriverAnalysis — sample-level diagnostics (point size ∝ sample depth)")
-    fig.tight_layout()
-    fig.savefig(out_path, bbox_inches="tight")
-    plt.close(fig)
-
-
-def _plot_gene_diagnostics(
-    gene_stats: pd.DataFrame,
-    gene_cohort_stats: pd.DataFrame,
-    out_path: str,
-    *,
-    skill_val_quantile: float = 0.75,
-) -> None:
-    """Gene reliability map with an absolute-error and a variance-normalized view.
-
-    Left: x=fraction samples abstained, y=median |residual| (absolute error),
-    color=training dynamic range, size=training mean expression. Right: the same
-    x versus gene-wise skill score (R²) among validation-dynamic genes (top
-    quartile of validation DR within cohort), where R² is stable; color=
-    validation dynamic range. Skill > 0 means the model beats the gene's mean.
-    """
-    x = gene_stats["fraction_abstained"].to_numpy(dtype=np.float64)
-    y = gene_stats["median_abs_residual"].to_numpy(dtype=np.float64)
-    color = gene_stats["training_dynamic_range"].to_numpy(dtype=np.float64)
-    mean_expr = gene_stats["training_mean_expression"].to_numpy(dtype=np.float64)
-
-    finite = np.isfinite(x) & np.isfinite(y)
-    x, y = x[finite], y[finite]
-    color = color[finite]
-    mean_expr = mean_expr[finite]
-    m_finite = mean_expr[np.isfinite(mean_expr)]
-    m_min = float(np.min(m_finite)) if m_finite.size else 0.0
-    m_max = float(np.max(m_finite)) if m_finite.size else 1.0
-    m_range = (m_max - m_min) or 1.0
-    sizes = 15 + 120 * ((mean_expr - m_min) / m_range)
-    sizes = np.where(np.isfinite(sizes), sizes, 20)
-
-    color_finite = color[np.isfinite(color)]
-    vmax = float(np.nanpercentile(color_finite, 95)) if color_finite.size else 1.0
-
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    ax = axes[0]
-    scatter = ax.scatter(
-        x, y, c=color, s=sizes, cmap="viridis", vmin=0, vmax=vmax,
-        alpha=0.7, edgecolor="none",
-    )
-    ax.axvline(float(np.nanmedian(x)), color="grey", ls="--", lw=0.8, alpha=0.7)
-    ax.axhline(float(np.nanmedian(y)), color="grey", ls="--", lw=0.8, alpha=0.7)
-    ax.set_xlabel("Fraction of samples abstained (|AOR|<=5)")
-    ax.set_ylabel("Median |residual| (absolute error)")
-    ax.set_title("Absolute error")
-    ax.text(0.02, 0.98, "low conf / low err\n(conservative)", transform=ax.transAxes,
-            va="top", ha="left", fontsize=7, color="#555555")
-    ax.text(0.98, 0.02, "high conf / high err\n(dangerous)", transform=ax.transAxes,
-            va="bottom", ha="right", fontsize=7, color="#555555")
-    cbar = fig.colorbar(scatter, ax=ax)
-    cbar.set_label("Training dynamic range (per-gene variance)")
-
-    # Right panel: variance-normalized skill on validation-dynamic genes.
-    ax2 = axes[1]
-    gcs = gene_cohort_stats.copy()
-    gcs["val_rank"] = gcs.groupby("cohort")["validation_dynamic_range"].rank(pct=True)
-    dyn = gcs[gcs["val_rank"] >= skill_val_quantile]
-    sx = dyn["fraction_abstained"].to_numpy(dtype=np.float64)
-    sy = dyn["skill_score"].to_numpy(dtype=np.float64)
-    sc = dyn["validation_dynamic_range"].to_numpy(dtype=np.float64)
-    sfinite = np.isfinite(sx) & np.isfinite(sy)
-    sc_finite = sc[np.isfinite(sc)]
-    svmax = float(np.nanpercentile(sc_finite, 95)) if sc_finite.size else 1.0
-    sc2 = ax2.scatter(
-        sx[sfinite], sy[sfinite], c=sc[sfinite], s=18, cmap="cividis",
-        vmin=0, vmax=svmax, alpha=0.7, edgecolor="none",
-    )
-    ax2.axhline(0.0, color="grey", ls="--", lw=0.8)
-    ax2.set_ylim(-1.0, 1.0)
-    ax2.set_xlabel("Fraction of samples abstained (|AOR|<=5)")
-    ax2.set_ylabel("Gene-wise skill score (R²)")
-    ax2.set_title("Variance-normalized skill (validation-dynamic genes)")
-    cbar2 = fig.colorbar(sc2, ax=ax2)
-    cbar2.set_label("Validation dynamic range")
-
-    fig.suptitle("CIDriverAnalysis — gene reliability map", fontsize=12)
-    fig.tight_layout()
-    fig.savefig(out_path, bbox_inches="tight")
-    plt.close(fig)
-
-
-def _plot_dropout_heatmap(
-    dropout: pd.DataFrame,
-    sample_stats: pd.DataFrame,
-    gene_stats: pd.DataFrame,
-    out_path: str,
-    *,
-    top_genes: int = _DROPOUT_TOP_GENES,
-) -> None:
-    """Gene x sample abstention heatmap for the most-abstained genes.
-
-    Rows = the ``top_genes`` genes with the highest abstention rate, ordered by
-    that rate; columns = samples grouped by cohort then descending TFx. Left
-    strips annotate each gene's training and (pooled) validation dynamic range;
-    top strips annotate sample TFx, depth, and cohort.
-    """
-    gene_order = list(
-        gene_stats.sort_values("fraction_abstained", ascending=False).index
-    )
-    gene_order = [g for g in gene_order if g in dropout.index][:int(top_genes)]
-
-    # Columns grouped by cohort, then descending TFx within cohort.
-    sample_meta = sample_stats.loc[[s for s in sample_stats.index if s in dropout.columns]]
-    sample_order = list(
-        sample_meta.sort_values(["cohort", "tfx"], ascending=[True, False]).index
-    )
-    matrix = dropout.loc[gene_order, sample_order].to_numpy(dtype=np.float64)
-
-    n_samples = len(sample_order)
-    fig = plt.figure(figsize=(max(6, 0.34 * n_samples + 3.5), 9))
-    gs = fig.add_gridspec(
-        4, 3,
-        height_ratios=[0.5, 0.5, 0.5, 12],
-        width_ratios=[0.45, 0.45, 12],
-        hspace=0.05, wspace=0.06,
-    )
-
-    cohort_codes = sample_stats.loc[sample_order, "cohort"].astype("category").cat.codes
-    ax_tfx = fig.add_subplot(gs[0, 2])
-    ax_depth = fig.add_subplot(gs[1, 2])
-    ax_cohort = fig.add_subplot(gs[2, 2])
-    ax_main = fig.add_subplot(gs[3, 2])
-    ax_train_dr = fig.add_subplot(gs[3, 0])
-    ax_val_dr = fig.add_subplot(gs[3, 1])
-
-    ax_tfx.imshow(
-        sample_stats.loc[sample_order, "tfx"].to_numpy()[None, :],
-        aspect="auto", cmap="magma",
-    )
-    ax_tfx.set_yticks([0]); ax_tfx.set_yticklabels(["TFx"], fontsize=7); ax_tfx.set_xticks([])
-    ax_depth.imshow(
-        sample_stats.loc[sample_order, "sample_depth"].to_numpy()[None, :],
-        aspect="auto", cmap="cividis",
-    )
-    ax_depth.set_yticks([0]); ax_depth.set_yticklabels(["depth"], fontsize=7); ax_depth.set_xticks([])
-    ax_cohort.imshow(
-        cohort_codes.to_numpy()[None, :], aspect="auto", cmap="Set2",
-    )
-    ax_cohort.set_yticks([0]); ax_cohort.set_yticklabels(["cohort"], fontsize=7); ax_cohort.set_xticks([])
-
-    ax_main.imshow(matrix, aspect="auto", cmap="Greys", vmin=0, vmax=1, interpolation="nearest")
-    ax_main.set_xlabel("samples (grouped by cohort, then descending TFx)")
-    ax_main.set_ylabel(f"top {len(gene_order)} most-abstained genes")
-    ax_main.set_yticks([])
-    ax_main.set_xticks(np.arange(n_samples))
-    ax_main.set_xticklabels(
-        [s.split("::", 1)[-1] for s in sample_order], rotation=90, fontsize=5,
-    )
-
-    def _dr_strip(ax, column: str, label: str):
-        values = np.log1p(
-            gene_stats.loc[gene_order, column].to_numpy(dtype=np.float64)
-        )
-        finite = values[np.isfinite(values)]
-        vmax = float(np.nanpercentile(finite, 98)) if finite.size else 1.0
-        ax.imshow(values[:, None], aspect="auto", cmap="viridis", vmin=0, vmax=vmax)
-        ax.set_xticks([0]); ax.set_xticklabels([label], rotation=90, fontsize=7)
-        ax.set_yticks([])
-
-    _dr_strip(ax_train_dr, "training_dynamic_range", "train DR")
-    _dr_strip(ax_val_dr, "validation_dynamic_range", "val DR")
-
-    fig.suptitle(
-        f"CIDriverAnalysis — top-{len(gene_order)} gene × sample abstention (1=abstained)"
-    )
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
 
@@ -1523,43 +1303,18 @@ def _fit_interaction_model(
     return coef_df
 
 
-def _plot_coverage_boundary_diagnostics(
-    long_df: pd.DataFrame,
-    coverage_path: str,
-    boundary_path: str,
-) -> None:
-    """Coverage and on/off-boundary abstention diagnostics (per gene×sample).
+def _plot_boundary_diagnostic(long_df: pd.DataFrame, boundary_path: str) -> None:
+    """Abstention against the on/off boundary (per gene×sample).
 
-    Coverage plot: fraction abstained and median |AOR| across effective tumor
-    coverage (TFx × gene-body depth) deciles. Boundary plot: the same versus
-    signed distance from the on/off boundary, stratified by coverage tertile —
-    abstention should peak near the boundary and at low coverage.
+    Fraction abstained and median |AOR| versus signed distance from the
+    on/off boundary, stratified by tertile of effective tumor coverage
+    (TFx × gene-body depth): abstention should peak near the boundary and at
+    low coverage.
     """
     d = long_df.copy()
     d["abs_aor"] = -d["neg_abs_aor"]
-
-    # --- Effective coverage diagnostic ---
     cov = pd.to_numeric(d["effective_tumor_coverage"], errors="coerce")
-    d_cov = d[np.isfinite(cov)].copy()
-    d_cov["cov_bin"] = pd.qcut(
-        d_cov["effective_tumor_coverage"], 10, labels=False, duplicates="drop",
-    )
-    grp = d_cov.groupby("cov_bin")
-    centers = grp["effective_tumor_coverage"].median()
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.3))
-    axes[0].plot(centers.to_numpy(), grp["abstain_flag"].mean().to_numpy(), "o-", color="#CC3311")
-    axes[0].set_ylabel("fraction abstained")
-    axes[1].plot(centers.to_numpy(), grp["abs_aor"].median().to_numpy(), "o-", color="#009988")
-    axes[1].set_ylabel("median |AOR|")
-    for ax in axes:
-        ax.set_xlabel("effective tumor coverage (TFx × gene-body depth)")
-        ax.grid(True, alpha=0.15)
-    fig.suptitle("CIDriverAnalysis — abstention vs effective tumor coverage", fontsize=12)
-    fig.tight_layout()
-    fig.savefig(coverage_path, bbox_inches="tight")
-    plt.close(fig)
 
-    # --- Boundary-distance diagnostic, stratified by coverage tertile ---
     d_b = d[np.isfinite(d["boundary_distance"]) & np.isfinite(cov)].copy()
     d_b["cov_tertile"] = pd.qcut(
         d_b["effective_tumor_coverage"], 3, labels=["low cov", "med cov", "high cov"],
@@ -1613,7 +1368,7 @@ def run_ci_driver_analysis(
         ``ci_lo``, ``ci_hi``, ``p0``, ``pi_gamma``, ``pi_normal`` (all genes x
         samples, restricted to the matched patient set) and ``tfx`` (Series).
     out_dir : output directory (``.../Benchmarking_Patient/CIDriverAnalysis``).
-    zarr_base : resolved Zarr base; defaults to ``resolve_zarr_base()``.
+    zarr_base : resolved Zarr base; defaults to the configured ``zarr_dir`` location.
     project_root : repository root; defaults to two levels above this file.
     """
     if not bundles:
@@ -1623,8 +1378,7 @@ def run_ci_driver_analysis(
     if project_root is None:
         project_root = Path(__file__).resolve().parent.parent
     if zarr_base is None:
-        from config.runtime_paths import resolve_zarr_base
-        zarr_base = resolve_zarr_base()
+        zarr_base = str(resolve_location("zarr_dir"))
 
     os.makedirs(out_dir, exist_ok=True)
     print(f"\n  ── CIDriverAnalysis ({', '.join(bundles)}) ──")
@@ -1685,19 +1439,6 @@ def run_ci_driver_analysis(
         os.path.join(out_dir, "gene_cohort_diagnostics.tsv"), sep="\t", index=False,
     )
 
-    _plot_sample_diagnostics(sample_stats, os.path.join(out_dir, "sample_diagnostics.pdf"))
-    _plot_gene_diagnostics(
-        gene_stats, gene_cohort_stats, os.path.join(out_dir, "gene_diagnostics.pdf"),
-    )
-
-    # Gene × sample abstention heatmap.
-    dropout = long_df.pivot_table(
-        index="gene", columns="sample", values="abstain_flag", aggfunc="mean",
-    )
-    _plot_dropout_heatmap(
-        dropout, sample_stats, gene_stats,
-        os.path.join(out_dir, "dropout_heatmap.pdf"),
-    )
 
     # --- Group 2: gene difficulty + drivers ---
     top10 = _plot_gene_difficulty(
@@ -1735,11 +1476,6 @@ def run_ci_driver_analysis(
     # Interaction model of error/confidence drivers.
     _fit_interaction_model(gene_cohort_stats, out_dir)
 
-    # Effective-coverage and on/off-boundary abstention diagnostics.
-    _plot_coverage_boundary_diagnostics(
-        long_df,
-        os.path.join(out_dir, "effective_coverage_diagnostic.pdf"),
-        os.path.join(out_dir, "boundary_distance_diagnostic.pdf"),
-    )
+    _plot_boundary_diagnostic(long_df, os.path.join(out_dir, "boundary_distance_diagnostic.pdf"))
 
     print("    CIDriverAnalysis complete")

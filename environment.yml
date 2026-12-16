@@ -1,0 +1,20 @@
+# Reproducible GPU environment: provides CUDA-enabled PyTorch and the R packages
+# used by the analysis extras. All Python dependencies come from pyproject.toml.
+#   micromamba create -f environment.yml
+name: proteus
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.10
+  - pip
+  - pytorch=2.5.1
+  - pytorch-cuda=12.1
+  - r-base
+  - bioconductor-limma
+  - bioconductor-genefu
+  - r-ggplot2
+  - pip:
+      - -e .[train,analysis]

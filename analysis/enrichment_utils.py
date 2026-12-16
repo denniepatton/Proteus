@@ -106,6 +106,29 @@ def convert_entrez_gmt(
     return converted
 
 
+def _score_only_ssgsea():
+    """gseapy's ssGSEA class with result assembly reduced to the scores.
+
+    gseapy builds leading-edge genes, matched-gene strings and running sums
+    for every sample and term. Monte Carlo scoring calls it once per draw and
+    reads only the normalised scores, so that assembly dominated its run
+    time. The ranking, the enrichment kernel and its arguments are gseapy's.
+    """
+    from gseapy.ssgsea import SingleSampleGSEA
+
+    class ScoreOnlySSGSEA(SingleSampleGSEA):
+        def to_df(self, gsea_summary, gmt, rank_metric, indices=None):
+            samples = list(rank_metric.columns)
+            self.res2d = pd.DataFrame({
+                "Name": [samples[int(summary.index)] for summary in gsea_summary],
+                "Term": [summary.term for summary in gsea_summary],
+                "ES": [summary.es for summary in gsea_summary],
+                "NES": [summary.nes for summary in gsea_summary],
+            })
+
+    return ScoreOnlySSGSEA
+
+
 def compute_ssgsea_score_matrix(
     expr_df: pd.DataFrame,
     gene_sets: Dict[str, List[str]],
@@ -114,8 +137,6 @@ def compute_ssgsea_score_matrix(
     max_size: int = 500,
 ) -> pd.DataFrame:
     """Compute a per-sample ssGSEA score matrix for the supplied gene sets."""
-    import gseapy as gp
-
     if expr_df.empty or not gene_sets:
         return pd.DataFrame()
 
@@ -126,21 +147,78 @@ def compute_ssgsea_score_matrix(
     if prepared_expr.empty:
         return pd.DataFrame()
 
-    result = gp.ssgsea(
-        data=prepared_expr,
-        gene_sets=gene_sets,
-        outdir=None,
-        min_size=min_size,
-        max_size=max_size,
-        no_plot=True,
-        verbose=False,
-    )
-    if getattr(result, "res2d", None) is None or result.res2d.empty:
+    scores = _run_ssgsea(prepared_expr, gene_sets, min_size, max_size)
+    if scores.empty:
         return pd.DataFrame()
-    return result.res2d.pivot(index="Term", columns="Name", values="NES").apply(
+    return scores.pivot(index="Term", columns="Name", values="NES").apply(
         pd.to_numeric,
         errors="coerce",
     )
+
+
+def _run_ssgsea(prepared_expr: pd.DataFrame, gene_sets: Dict[str, List[str]], min_size: int, max_size: int) -> pd.DataFrame:
+    """One row per sample and gene set with the enrichment score (ES) and gseapy's normalised score (NES)."""
+    # The arguments below are the defaults of gseapy.ssgsea, stated so that the scores do not move with them.
+    result = _score_only_ssgsea()(
+        data=prepared_expr,
+        gene_sets=gene_sets,
+        outdir=None,
+        sample_norm_method="rank",
+        correl_norm_type="rank",
+        min_size=min_size,
+        max_size=max_size,
+        permutation_num=None,
+        weight=0.25,
+        threads=4,
+        seed=123,
+        no_plot=True,
+        verbose=False,
+    )
+    result.run()
+    if getattr(result, "res2d", None) is None:
+        return pd.DataFrame()
+    return result.res2d
+
+
+def compute_retained_ssgsea_score_matrix(
+    expr_df: pd.DataFrame,
+    retained: pd.DataFrame,
+    gene_sets: Dict[str, List[str]],
+    *,
+    min_size: int,
+    max_size: int = 500,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """ssGSEA scores with every sample ranked and scored on its own retained genes, and the retained members per set.
+
+    ``retained`` is a boolean genes x samples table; a measurement that is
+    not retained is removed from that sample before its genes are ranked.
+    gseapy divides every enrichment score of a call by the range of the
+    scores over its samples and gene sets, so the samples are scored one at
+    a time and then normalised together in the same way: with everything
+    retained the result equals ``compute_ssgsea_score_matrix``. A gene set
+    with fewer than ``min_size`` retained members in a sample has no score
+    there.
+    """
+    retained = retained.reindex(index=expr_df.index, columns=expr_df.columns).fillna(False).astype(bool)
+    enrichment = pd.DataFrame(np.nan, index=list(gene_sets), columns=expr_df.columns, dtype=float)
+    counts = pd.DataFrame(0, index=list(gene_sets), columns=expr_df.columns, dtype=int)
+    for sample in expr_df.columns:
+        column = expr_df.loc[retained[sample], [sample]]
+        prepared = prepare_expression_matrix_for_scores(column, context="ssGSEA score matrix")
+        present = set(prepared.index)
+        members = {name: [gene for gene in dict.fromkeys(genes) if gene in present] for name, genes in gene_sets.items()}
+        counts[sample] = pd.Series({name: len(genes) for name, genes in members.items()})
+        scorable = {name: genes for name, genes in members.items() if min_size <= len(genes) <= max_size}
+        if not scorable:
+            continue
+        scores = _run_ssgsea(prepared, scorable, min_size, max_size)
+        if not scores.empty:
+            enrichment.loc[scores["Term"].to_numpy(), sample] = pd.to_numeric(scores["ES"], errors="coerce").to_numpy()
+    values = enrichment.to_numpy()
+    if not np.isfinite(values).any():
+        return pd.DataFrame(), counts
+    spread = float(np.nanmax(values) - np.nanmin(values))
+    return (enrichment / spread).dropna(how="all").rename_axis(index="Term", columns="Name"), counts
 
 
 def aggregate_ssgsea_score_matrices(
@@ -204,6 +282,7 @@ def aggregate_ssgsea_score_matrices(
 __all__ = [
     "aggregate_ssgsea_score_matrices",
     "build_entrez_to_symbol",
+    "compute_retained_ssgsea_score_matrix",
     "compute_ssgsea_score_matrix",
     "convert_entrez_gmt",
     "load_gmt",

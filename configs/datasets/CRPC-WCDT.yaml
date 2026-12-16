@@ -1,0 +1,14 @@
+# CRPC-WCDT.yaml
+# Castration-Resistant Prostate Cancer - West Coast Dream Team Tumor patient dataset
+
+name: CRPC-WCDT
+
+# Profile directories, relative to input_dir
+tss_dir: "CRPC-WCDT_data/Triton_TSS/results/"
+gb_dir: "CRPC-WCDT_data/Triton_GB/results/"
+
+# Label files, relative to labels_dir (null when unavailable)
+labels:
+  tfx: "CRPC-WCDT_TFX_Subtype.tsv"
+  tumor_exp: "CRPC-WCDT_Log2CPMplus1.tsv"
+  background_exp: null
