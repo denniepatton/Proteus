@@ -48,7 +48,7 @@ balanced GVW-r is taken. Xenograft, mixture and healthy-donor sources are
 trained on and reported but do not enter the objective. Dropout was then set to
 0.25 in both models: with each TDS patient lineage held out whole it predicted
 the unseen lineage better than the sweep's 0.1 (GVW-CRPS 1.132 against 1.142).
-Earlier sweeps (`configs/experiments/archive/`) used a CRPS-skill objective
+Earlier sweeps used a CRPS-skill objective
 against a gene climatology and, for some, a second GVW-r objective. Full
 definitions are in the main README (Training, Hyperparameter search).
 
@@ -127,8 +127,9 @@ The `Audit` group writes these tables and fails if any independence check fails.
 
 - **CUP gene coverage.** The CUP predictions hold about 700 fewer genes than
   those of the other cohorts (17,959 against 18,668 for CRPC-WCDT), most of
-  them on chromosomes 6, 17 and 19. In the cross-cohort panels such a gene
-  keeps its other cohorts and is missing for CUP alone.
+  them on chromosomes 6, 17 and 19. In the cross-cohort single-gene panels
+  such a gene keeps its other cohorts and is missing for CUP alone; program
+  scores are ranked over the genes every cohort has (see Program scores).
 - **Production leave-one-cohort-out folds.** `data/Production_sample-splits.tsv`
   holds each patient cohort out in one fold (CRPC-RA 1, CRPC-WCDT 2, SCLC 3,
   BLCA-RA 4, CUP 5). The fold's validation predictions
@@ -216,109 +217,52 @@ registry entry and its name in those views.
   Neighbours, distances and the feature set are written beside the predictions.
   The RNA-space neighbour drawn by the `Examples` group uses the query's own
   RNA and remains an oracle illustration.
-- **Baseline.** `TrainingMean` is the per-gene mean RNA over the independent
-  TDS training units (mixtures excluded) and is the baseline of every
-  benchmark. Being constant across samples it has ρGVW = 0 by the convention
-  below, and is informative for sample ρ, error, ROC and activity calls. The
-  within-gene shuffle of the truth that the submission called naïve is not
-  scored anywhere; it survives only as the labelled illustration of the
-  `Examples` group.
-- **Ablations** of Proteus are compared with the full model in their own
-  section (`Benchmarking_Patient/Ablations`, Proteus and its ablations only)
-  and appear in the `COMPLETE` panels; the paired estimates in `COMPLETE`
-  compare every other method.
-- **Cohorts are scored one at a time.** Original-depth panels show
-  CRPC-WCDT and BLCA-RA side by side and never pooled: across patients of
-  different cancers a gene's correlation counts the differences between
-  cancers, which confounds ρGVW. Only `DepthTFx` (the lines against tumor
-  fraction) and `PanelSize` pool the two cohorts' patients.
-- **One set of observations.** Within a benchmark every model is scored on the
-  gene–sample pairs that are finite for the truth and for all loaded models
-  (`benchmarking._shared_benchmark_universe`; `universe = shared` in the
-  estimate tables). A method's estimate on its own pairs is kept as `universe = own`. APEX's gene
-  table removes about 9% of the PHS pairs.
-- **Output scale.** Mean absolute error and RMSE are computed only for
-  log2(CPM+1) outputs; EPIC-Seq and APEX are compared by rank, ROC and
-  activity calls, and no assay is rescaled with test RNA. EPIC-Seq in WGS mode
-  is nearly constant on the admixtures (`inferredGEP` ≈ 8.15 with saturated
-  PFE), which is reported, not corrected. On PHS the APEX matrix has
-  within-sample ρ ≈ 0 against RNA (its values vary more between samples than
-  between genes); it is shown as it is.
-- **Activity calls when methods are compared.** Every method, Proteus
-  included, is cut the same way: at the score that maximises Youden's J
-  against RNA activity (log2(CPM+1) ≥ 2 in the tumor RNA) over every
-  gene–sample pair of PHS, and that cut is applied unchanged to the patient
-  cohorts: no patient label sets it, and no method gains from having an
-  output on the RNA scale. One cut per method, all genes
-  (`comparators.activity_cuts`; written as `activity_cuts.tsv` beside the
-  tables that use it). This governs the on/off confusion panels of `COMPLETE`
-  and `SUBSET` and the call rows of `COMPLETE/estimates.tsv`; the
-  uncertainty-informed Proteus row abstains by |AOR| and uses no cut, and
-  analyses of Proteus alone keep the RNA threshold. A method without PHS
-  predictions makes no calls.
-  The cut is tuned at the PHS depths (10× and 5×) and can sit far from the
-  best cut of a deep patient library, which is the cost of not tuning on
-  patients.
-
-## Statistics
-
-Implemented in `analysis/estimands.py`; counts are always finite pairs used.
-
-- **Sample ρ**: Spearman across genes within a sample.
-- **ρGVW**: Spearman of each gene across patients, averaged with weights equal
-  to the gene's RNA variance (n − 1) across the evaluated patients. A gene needs
-  ≥ 5 finite pairs and non-constant truth. A constant prediction of a varying
-  gene has no defined correlation; it is scored 0 so that every method is
-  averaged over the same genes (this is why the training-mean predictor has
-  ρGVW = 0). Weights depend only on the truth, so they are identical across
-  methods, and each bootstrap draw re-estimates them from its own patients.
-- **Error**: mean absolute error and RMSE per sample, then the equal-patient mean.
-- **Activity**: RNA log2(CPM+1) **≥ 2** is active. The activity odds ratio is
-  AOR = log2((π_N + 10⁻⁶) / (1 − π_N + 10⁻⁶)) with π_N the weight of the Normal
-  mixture component. AOR > 3 is called active, AOR < −3 inactive, and
-  −3 ≤ AOR ≤ 3 abstains (odds of 8 to 1, π_N above 8/9 or below 1/9). The
-  bound is one run-wide setting,
-  `--aor_threshold` (absolute value; default 3), read through
-  `estimands.aor_bound()` by every gated call, panel and table; the pooled
-  confusion panels carry it in their file name (`OnOffConfusion_AORAbs3_…`).
-  PPV, NPV, sensitivity and specificity are computed on
-  retained calls and reported with the retained fraction; a rate with an empty
-  denominator is undefined. Missing predictions are not abstentions. The
-  abstention rate is the abstained share of the gene–sample pairs with a
-  prediction, over all genes. Methods off the RNA scale are called
-  at their PHS-tuned cut (Comparators).
-- **AUROC** uses tied ranks and is undefined when one class is absent.
-- **PI90 coverage**: the fraction of observations with q05 ≤ RNA ≤ q95
-  (inclusive, zeros and tied bounds retained), as the equal-patient mean and
-  pooled over gene–sample pairs, with the median interval width. Intervals are
-  the model's own. Coverage is distinct from the retained-call fraction and
-  from confidence intervals of metrics. q05 is exactly 0 wherever the
-  predictive CDF at zero, π_zero + π_normal·Φ(−μ/σ), is at least 0.05.
-  `predict` writes that value; prediction files written before the solver
-  returned the boundary exactly hold a bisection residue of about 1e-15
-  there, which excluded every RNA value of exactly 0, so the reader
-  (`analysis_utils.exact_lower_quantile`) sets it from the stored mixture
-  parameters. Old and new files therefore give the same coverage.
-- **Uncertainty**: paired patient-cluster bootstrap, 1,000 draws, seed 42.
-  Patients (xenograft lines for PHS and PDX) are resampled with replacement
-  within cohort, each with all of its samples; a unit drawn twice contributes
-  twice. Every method, condition and difference is recomputed inside the same
-  draw, so intervals of differences are paired. Intervals are 2.5–97.5
-  percentiles of valid draws; attempted and valid draws, units per stratum and
-  single-unit strata are exported with every estimate.
+- **Baseline.** `TrainingMean` is the per-gene mean tumor RNA over the 90
+  independent TDS training units that carry their own tumor RNA (CRPC-RA,
+  SCLC, PC-PDX, SCLC-PDX; `cohorts.training_units`). Mixtures repeat their
+  parent's RNA and the HD-L healthy donors have no tumor RNA, so neither
+  enters. It is the baseline of every benchmark. Being constant across
+  samples it has ρGVW = 0 by the convention below, and is informative for
+  sample ρ, error, ROC and activity calls. The single-unit strata are
+  exported with every estimate.
 - **Targets and signatures** on a shared scale keep Pearson correlation.
-- **Signature scores with uncertainty.** The cross-cohort ssGSEA scores are
-  written four ways: from the point predictions (`raw`, and `zscore` within
-  the pooled samples), from the confident measurements only (`confident`:
-  a gene–sample prediction with |AOR| at or below the bound is removed
-  before that sample's genes are ranked, and a set left with fewer than 3
-  members has no score in that sample; retained members are listed in
-  `shortlist_confident_gene_counts.tsv`), and as the median over
-  `--montecarlo_draws` (100) draws from the predictive distributions with
-  the 5th to 95th percentile drawn through each point (`mcmedian`). gseapy
-  divides the enrichment scores of a call by their range over its samples
-  and sets; cohorts are scored separately, so that scale is set within
-  each cohort for all four.
+- **Program scores** (`program_scores.py`). Wherever a gene set is scored
+  (shortlist signatures, Hallmark pathways, the CUP programs), three scores
+  are written, each a function of one sample alone, so a sample's score
+  does not move with the samples scored beside it:
+  - `ssgsea`: the ssGSEA enrichment score (ES) of the expression values; for
+    predictions, of the predictive means. It is the raw ES, not gseapy's
+    NES, which divides by the range of the scores of one call and so
+    depends on the other samples and sets in it. The ES is computed in
+    closed form and equals gseapy's to rounding when a sample has no tied
+    values (unit-tested); tied genes share their mean rank, where gseapy
+    orders them as listed, which makes its score depend on gene order.
+  - `ssgsea_mc_median`, `ssgsea_mc_q5`, `ssgsea_mc_q95`: median and 90%
+    interval of that ES over `--montecarlo_draws` (1,000) draws from the
+    predictive distributions.
+  - `standardized`: the mean over the set's genes of
+    (x − mean) / max(sd, 0.5), with each gene's mean and s.d. taken from
+    the tumor RNA of the 50 TDS patients (34 CRPC-RA, 16 SCLC;
+    `reference/TDS_patient_expression_reference.tsv`). The same parameters
+    serve measured and predicted expression, so one new sample can be
+    scored without RNA or a cohort. The floor of 0.5 log2(CPM+1) keeps
+    nearly invariant reference genes from inflating standardised errors; it
+    is a regularisation choice, and `standardized_floor_sensitivity.tsv`
+    reports every analysis at floors of 0.25 and 1.0 as well.
+
+  Measured RNA, predicted means and every draw of an analysis are ranked
+  over one gene universe: the genes finite in all of them (in `CrossCohort`,
+  in every cohort, so CUP's missing genes leave it for all). A set's members
+  are its genes in that universe. Nothing is rescaled on the samples being
+  evaluated: the within-cohort z-scores, the scores restricted to confident
+  measurements and the z(NE) − z(AR) composite of earlier versions are
+  gone; the NE-versus-AR composite is the difference of the two
+  standardized scores. For CRPC-RA and SCLC the reference patients are the
+  evaluated patients themselves, so there the reference is fixed in
+  advance but not independent. Paired-visit, treated-versus-untreated and
+  metastasis-composition features follow the ES; the metastasis table also
+  carries the standardized scores. Cox models scale each score to unit
+  s.d. within the cohort, as a unit for the hazard ratio only.
 - **Cohort-level values of the benchmark panels** (`COMPLETE`, `SUBSET`)
   carry a 95% interval from redrawing patients (xenograft lines on PHS)
   with every model rescored on the same draw; the point is the value on the
@@ -330,59 +274,41 @@ Implemented in `analysis/estimands.py`; counts are always finite pairs used.
   the truth-variance-weighted mean of the within-gene correlations and MAE
   the per-patient error over its genes, averaged over patients; each draw of
   patients recomputes both.
-- **Panel size**: a Hallmark set's score is the mean of its genes after
-  standardising each gene with its mean and s.d. in the TDS training RNA,
-  for tissue and prediction alike, so a single-gene panel is defined and no
-  test RNA sets the scale. Agreement is Pearson's r across patients between
-  a reduced-panel score and the full-set tissue score. Random panels are
-  nested and drawn 100 times per set; the most confident genes are ranked
-  once by median |AOR| from predictions alone. The patients of CRPC-WCDT and
-  BLCA-RA are pooled. Lines are the median over gene sets with a 5–95% band,
-  drawn once for all 23 sets and once for the 10 sets Proteus recovers best:
-  those with the highest r between the full-set Proteus and tissue scores at
-  original depth, libraries that are not among the panel-size conditions.
-- **Specimen effects**: per-sample metrics are compared between serum and
-  plasma within a cohort by a two-sided Mann–Whitney test (groups of at
-  least 3). ρGVW is a property of a group of patients and needs five per
-  gene, so it is given by blood component for CRPC-RA only. Associations
-  with the death-to-tissue-acquisition interval are Spearman correlations.
-- **Leave-one-cohort-out**: the TDS and production fold models are scored
-  on the gene–sample pairs both predict; differences (production minus TDS)
-  are recomputed inside each draw of patients.
-- **CUP IHC**: markers with ≥ 3 positive and ≥ 3 negative patients are tested by
-  exact two-sided label permutation with BH correction across tested markers;
-  the expression analysis is a separate, secondary family. The marker
-  correlation heatmap gives the Spearman agreement of tumor RNA, prediction
-  and binary IHC status for each single-gene marker, for cells with at least
-  five patients and, against IHC, both statuses.
-- **Differential expression**: limma-trend with robust empirical Bayes and
-  observation weights (1 / PI90 width)², normalised to mean 1; BH adjustment.
-  Paired comparisons block on patient: `~ 0 + visit + patient`, contrast
-  end-stage − cycle 1.
-- **Paired visits with few patients** (`paired_visits.py`; the eight cycle 1
-  / end-stage pairs). Beside the standard fit, written with its counts at
-  several cut-offs to `paired_variants/variant_summary.tsv`:
-  *TREAT*, which tests |log2FC| > log2(1.2) itself instead of filtering on
-  the estimate (predictions are compressed, so few genes reach a doubling);
-  *reliability-weighted* Benjamini–Hochberg, P / w with w proportional to
-  the gene's Spearman ρ across the CRPC-RA patients of TDS
-  cross-validation (negative set to 0, mean 1), patients who are not in
-  the pairs; *reliable genes*, testing only the top 25% by that ρ; and
-  *adjusted* fits with each library's tumor fraction, depth, or both as
-  covariates, where the contrast is the change at no within-patient
-  difference in them. `covariate_influence.tsv` counts the genes whose
-  change is associated with each covariate. A *global sign-flip test*
-  compares the number of genes at paired-t P < 0.01 with its distribution
-  over all 256 sign patterns of the patients, genes kept together, so it
-  supports a change without naming genes; its smallest possible P is
-  2/256. *Tissue direction* correlates the cfDNA changes with the tumor RNA
-  difference between treated and untreated end-stage patients, which
-  shares the treatment contrast and none of the collection differences.
-  Every cycle 1 library is a clinical draw and every end-stage library an
-  autopsy draw, so collection setting is aliased with the visit and cannot
+- **Panel size** (`panel_size.py`): a program score is the mean
+  reference-standardized expression of a panel of its genes (as
+  `standardized` above), for tissue and prediction alike. Panels of 1, 2, 5,
+  10, 20, 50 and 100 genes and the full program are scored at 30×, at native
+  tumor fraction and at 10%, 5% and 3%, on the CRPC-WCDT and BLCA-RA
+  patients present in all four conditions; the target is always the
+  measured full-program score.
+  - *Programs*: Hallmark sets with at least 100 eligible genes (complete in
+    the reference, the TDS patient RNA and held-out-fold predictions, and
+    every evaluated library). A program is *coherent* when the mean
+    correlation of each gene with the rest of its program in TDS patient
+    RNA, cohort means removed, has a patient-bootstrap 95% lower bound above
+    zero (`program_coherence.tsv`). The primary figure uses the coherent
+    programs; `recovery_all_programs` uses every scored one.
+  - *Panels*: measured RNA on random panels, Proteus on the same panels
+    (500 nested gene orders per program), and Proteus on OOF-ranked genes.
+    The ranking uses the TDS patients only: the correlation, cohort means
+    removed, of a gene's held-out-fold prediction with the measured score
+    of the rest of its program (`development_gene_ranking.tsv`).
+  - *Recovery* (`recovery`): Pearson's r across patients with the measured
+    full-program score after removing cohort means, averaged over donor
+    replicate sets and over programs, with a 95% interval from 2,000 paired
+    patient resamples stratified by cohort (the same draws for every curve
+    and condition; a resampled cohort is centred on itself).
+  - *Skill* (`skill`): 1 − MSE(Proteus) / MSE(reference), on uncentred
+    scores, pooled over the coherent programs; the reference assigns every
+    patient the reference mean (a score of 0). Negative skill means the
+    reference mean is closer in squared error.
+  - *By program* (`recovery_by_program_heatmap`): the OOF-ranked recovery of
+    every scored program, ordered by coherence.
+
+  This removes genes from a score and does not pool sequencing reads.
   be adjusted for; all eight end-stage libraries are plasma, so serum
   against plasma does not vary among the pairs.
-- **Survival**: one Cox model per Hallmark ssGSEA score, unadjusted and with
+- **Survival**: one Cox model per Hallmark program and score (the three program scores), unadjusted and with
   cycle 1 tumor fraction, covariates scaled to unit s.d.; BH q over the 50
   pathways, printed beside each nominal P value in the forest plots (bold
   label: q < 0.05 in the adjusted model). Proportional hazards are tested per
@@ -410,18 +336,20 @@ its topic. Everything is plotted by `plot_utils.py`.
 | `audit.py` | `Audit` |
 | `examples.py` | `Examples` |
 | `benchmarking.py` | `Benchmarking_Synthetic`, `Benchmarking_Patient`: COMPLETE and SUBSET panels, ROC, activity-call confusion, uncertainty against error |
-| `benchmark_estimates.py` | paired estimates written into `COMPLETE`, `Ablations`, `DepthTFx`, `PanelSize` |
+| `benchmark_estimates.py` | paired estimates written into `COMPLETE`, `Ablations`, `DepthTFx` |
+| `panel_size.py` | `Benchmarking_Patient/PanelSize` |
+| `program_scores.py` | the three program scores, their gene universe and the TDS patient reference |
 | `ci_driver_analysis.py` | `Benchmarking_Patient/CIDriverAnalysis` (reads the compiled Zarr stores) |
-| `validation.py` | `Calibration`, `Validation_PDX`, `Validation_Patient` runners and per-cohort suites |
+| `validation.py` | `Uncertainty`, `Validation_PDX`, `Validation_Patient` runners and per-cohort suites |
 | `oof_diagnostics.py`, `activity_calls.py`, `reliability.py` | held-out-fold diagnostics, AOR curves, gene reliability |
-| `interval_coverage.py` | `Calibration/PI90Coverage` |
+| `interval_coverage.py` | `Uncertainty/PI90Coverage` |
 | `ihc.py`, `pam50.py`, `metastasis_composition.py`, `crpc_ra.py` | IHC agreement, PAM50, CRPC-RA metastasis composition, CRPC-RA / Pluvicto overlap and pairs |
 | `gene_architecture.py` | `Validation_Patient/GeneArchitecture` |
 | `specimen_effects.py` | `Validation_Patient/SpecimenEffects` |
 | `leave_cohort_out.py` | `Validation_Patient/LeaveCohortOut` |
 | `discovery.py`, `pluvicto.py` | `Discovery_Patient`: CRPC-UW, CRPC-Pluvicto, NEPC detection |
 | `cup_analysis.py` | `Validation_Patient/CUP` |
-| `differential_expression.py`, `limma_de.R`, `enrichment_utils.py` | limma, GSEA, ssGSEA |
+| `differential_expression.py`, `limma_de.R`, `enrichment_utils.py` | limma, GSEA, gene-set files |
 | `paired_visits.py` | small-sample variants of the paired cycle 1 / end-stage comparison and the influence of tumor fraction and depth |
 | `knn_baseline.py` | writes the `kNN_cfDNA` predictions (run before the analysis) |
 | `compare_results.py` | compares two result trees |
@@ -436,7 +364,7 @@ Audit/                      routing, independence checks, condition grid, input 
 Examples/
 Benchmarking_Synthetic/     COMPLETE/ SUBSET/
 Benchmarking_Patient/       COMPLETE/ SUBSET/ CIDriverAnalysis/ Ablations/ DepthTFx/ PanelSize/
-Calibration/                OOF_Patient/ OOF_CRPC-RA/ OOF_SCLC/ PI90Coverage/
+Uncertainty/                OOF_Patient/ OOF_CRPC-RA/ OOF_SCLC/ PI90Coverage/
 Validation_PDX/             PC-PDX/ SCLC-PDX/ CrossCohort/
 Validation_Patient/         CRPC-RA/ SCLC/ CRPC-WCDT/ BLCA-RA/ CrossCohort/ CUP/ GeneArchitecture/ SpecimenEffects/ LeaveCohortOut/
 Discovery_Patient/          CRPC-Pluvicto/ CRPC-UW/ NEPC_Detection_ROC/
@@ -474,7 +402,7 @@ python interpretation/interpretation.py --preset tds-full
 ```
 
 `--group <name>` runs one of `Audit`, `Examples`, `Benchmarking_Synthetic`,
-`Benchmarking_Patient`, `Calibration`, `Validation_PDX`, `Validation_Patient`,
+`Benchmarking_Patient`, `Uncertainty`, `Validation_PDX`, `Validation_Patient`,
 `Discovery_Patient`. A quick end-to-end check uses fewer draws and its own
 directory: `--group Benchmarking_Patient --bootstrap_draws 50 --results_dir /tmp/proteus_smoke`.
 
@@ -484,10 +412,10 @@ directory: `--group Benchmarking_Patient --bootstrap_draws 50 --results_dir /tmp
 | `--overwrite` | rerun groups and sub-analyses whose outputs exist |
 | `--n_workers` | worker processes (default: the CPUs granted to the job) |
 | `--bootstrap_draws`, `--bootstrap_seed` | patient-cluster bootstrap behind every 95% interval (1,000; 42) |
-| `--montecarlo_draws` | expression draws behind score intervals (100) |
+| `--montecarlo_draws` | expression draws behind score intervals (1,000) |
 | `--minimum_tfx` | tumor-fraction minimum of the original-depth patient cohorts (0.05) |
 | `--aor_threshold` | absolute activity-odds-ratio bound of every gated call (3); the sign is ignored, so 5 means ±5. Use a separate `--results_dir` per bound |
-| `--dim_ambiguous`, `--scatter_ci` | display options of the single-gene scatters |
+| `--dim_ambiguous`, `--scatter_ci` | display options of the single-gene scatters; `--dim_ambiguous` draws samples inside the AOR band hollow and leaves them out of that panel's fit and statistics, and changes nothing else |
 
 - **Missing inputs.** An input that does not exist is announced once in a
   banner, the outputs that need it are skipped, the run continues, and every
@@ -526,22 +454,22 @@ R2.1, R2.M3, R2.M6) have no row.
 | same | Proteus across the grid, per cohort and pooled: ρGVW, sample ρ, MAE, PI90 coverage and width, abstention rate (all genes), four target genes | `DepthTFx/{gvw_rho,sample_rho,MAE,PI90_coverage,PI90_width,abstention_rate}_by_depth_and_TFx`, `target_gene_<gene>`, `target_genes.tsv` |
 | same | Every estimate of the grid, per-donor rows, matched-parent rows and the conditions scored | `DepthTFx/estimates.tsv`, `condition_manifest.tsv`, `method_coverage.tsv` |
 | R1.11 | TDS model against production models that never saw the cohort, on the same patients: ρGVW, MAE, sample ρ, PI90 coverage, with paired differences; cohorts the TDS model cross-validates are drawn apart from cohorts it never saw | `Validation_Patient/LeaveCohortOut/{gvw_rho,MAE,sample_rho,PI90_coverage}_TDS_vs_production.{pdf,tsv}`, `estimates.tsv` |
-| R1.5 | Abstention per gene–sample pair: held-out-fold diagnostics and uncertainty against error | `Calibration/OOF_*/`, `Calibration/PI90Coverage/`, `Benchmarking_Patient/{AbsAOR,CIWidth}_vs_AbsResidual_<set>.pdf`, `Benchmarking_Patient/CIDriverAnalysis/` |
-| R1.6 | Hallmark program scores against panel size (all, 100, 50, 25, 10, 5, 1 genes) at 30× and native, 10%, 5%, 3% tumor fraction: tissue RNA on random panels, Proteus on the same panels, Proteus on its most confident genes | `Benchmarking_Patient/PanelSize/panel_size.{pdf,tsv}` (all sets), `panel_size_best_recovered_sets.{pdf,tsv}`, `panel_size_by_gene_set.tsv`, `gene_set_membership.tsv` (with each set's original-depth agreement); both cohorts pooled |
+| R1.5 | Abstention per gene–sample pair: held-out-fold diagnostics and uncertainty against error | `Uncertainty/OOF_*/`, `Uncertainty/PI90Coverage/`, `Benchmarking_Patient/{AbsAOR,CIWidth}_vs_AbsResidual_<set>.pdf`, `Benchmarking_Patient/CIDriverAnalysis/` |
+| R1.6 | Hallmark program scores against panel size (1, 2, 5, 10, 20, 50, 100 genes, full) at 30× and native, 10%, 5%, 3% tumor fraction: measured RNA on random panels, Proteus on the same panels, Proteus on OOF-ranked genes; recovery with paired patient-bootstrap intervals, skill against the reference mean, and each program | `Benchmarking_Patient/PanelSize/recovery.{pdf,tsv}` (coherent programs), `recovery_all_programs.{pdf,tsv}`, `skill.{pdf,tsv}`, `recovery_by_program_heatmap.{pdf,tsv}`, `recovery_by_program.tsv`, `program_coherence.tsv`, `development_gene_ranking.tsv` |
 | R1.7, R1.8, R2.5, R2.6, R2.10 | Every model at original depth, per cohort, each value with its patient-resampled interval; paired differences of Proteus to each comparator | `Benchmarking_Patient/{COMPLETE,SUBSET}/benchmark_cohort_*.pdf`, `ROC_<set>_<cohort>.pdf`, `summary_benchmarking.tsv`; `COMPLETE/{gvw_rho,MAE}_paired_difference.{pdf,tsv}`, `COMPLETE/estimates.tsv`, `COMPLETE/activity_cuts.tsv` |
 | same | Xenograft benchmark by depth and tumor fraction, with line-resampled intervals; paired differences in the table | `Benchmarking_Synthetic/{COMPLETE,SUBSET}/benchmark_lines_{10x,5x}.pdf`, `COMPLETE/estimates.tsv` |
 | R2.6, R2.10 | Activity calls of every method at its own cut, with the gated Proteus calls: both cohorts side by side (the shortlist view without the training mean) | `Benchmarking_Patient/{COMPLETE,SUBSET}/OnOffConfusion_AORAbs3_<set>_by_cohort.{pdf,tsv}` |
 | R2.5, R2.11 | Input and output-head ablations against the full model in CRPC-WCDT and BLCA-RA | `Benchmarking_Patient/Ablations/benchmark_cohort_{gvw_rho,mae}.pdf`, `{gvw_rho,MAE}_paired_difference.{pdf,tsv}`, `estimates.tsv`, `ablation_inputs.tsv`, `pending_inputs.tsv` |
 | R1.9, R2.9, R2.M2, R2.M4 | CUP: matched tumor RNA, activity ROC, IHC markers | `Validation_Patient/CUP/expression_<CUP id>.pdf`, `matched_RNA_summary.tsv`, `matched_expression_metrics.tsv`, `activity_ROC_<set>.pdf`, `activity_ROC_operating_points_<set>.pdf`, `activity_operating_points.tsv`, `marker_AUROC.{pdf,tsv}`, `marker_correlation_heatmap.pdf`, `marker_correlations.tsv`, `marker_<marker>_aor.pdf`, `marker_discrimination.tsv` |
 | same | CUP populations and joins | `CUP/patient_join_audit.tsv`, `population_counts.tsv`, `marker_join_audit.tsv` |
-| R1.9, R2.M4 | Cross-cohort targets and signatures with CUP as a fifth, held-out cohort (circle: cross-validation; diamond: held out) | `Validation_Patient/CrossCohort/gene_target_scatters/`, `ShortlistScores/` (`scatter_plots/<set>_{raw,zscore,confident,mcmedian}.pdf`, `shortlist_scores_*.tsv`), `PAM50/`, `summary_metrics.tsv` |
+| R1.9, R2.M4 | Cross-cohort targets and signatures with CUP as a fifth, held-out cohort (circle: cross-validation; diamond: held out) | `Validation_Patient/CrossCohort/gene_target_scatters/`, `ShortlistScores/` (`scatter_plots/<set>_{ssgsea,ssgsea_mc,standardized}.pdf`, `scores_{predicted,truth}_<score>.tsv`, `standardized_floor_sensitivity.tsv`), `PAM50/`, `summary_metrics.tsv` |
 | R2.7 | Rapid-autopsy specimens: per-sample accuracy by cohort and blood component (serum, plasma), ρGVW by component for CRPC-RA, and accuracy against the death-to-tissue-acquisition interval for BLCA-RA | `Validation_Patient/SpecimenEffects/sample_metrics_by_blood_component.{pdf,tsv}`, `blood_component_tests.tsv`, `gvw_rho_by_blood_component.{pdf,tsv}`, `<metric>_by_death_to_tissue_acquisition.pdf`, `death_to_tissue_acquisition_associations.tsv` |
 | R2.8 | Patients shared by CRPC-RA and CRPC-Pluvicto are outside the TDS split; pairs and treated-versus-untreated comparisons | `Audit/leakage_audit.tsv`, `Audit/CRPC-RA_Pluvicto_overlap.tsv`, `Validation_Patient/CRPC-RA/CRPC-RA_Pluvicto-vs-Untreated/` (`pair_audit.tsv`, `paired_patient_map.tsv` with each library's tumor fraction, depth and collection, `paired_change_in_tumor_fraction_and_depth.pdf`, `paired_change_*.tsv`, `Pluvicto_pharmacodynamics/`, its `paired_variants/` (`variant_summary.tsv`, `covariate_influence.tsv`, `global_sign_flip_test.tsv`, `tissue_direction*`, one table and volcano per variant), `paired_c1-death-rna/`) |
-| R2.9, R2.M5 | Survival over the 50 Hallmark pathways: hazard ratios, intervals, nominal P and BH q, proportional-hazards tests, Kaplan–Meier panels with numbers at risk | `Discovery_Patient/CRPC-Pluvicto/survival_{raw,mcmedian}/forest_pathway*.pdf`, `cox_pathway_results*.tsv` (`_mv`: adjusted for tumor fraction), `km_pathway_*.pdf`, `km_pathway_denominators*.tsv` |
+| R2.9, R2.M5 | Survival over the 50 Hallmark pathways: hazard ratios, intervals, nominal P and BH q, proportional-hazards tests, Kaplan–Meier panels with numbers at risk | `Discovery_Patient/CRPC-Pluvicto/survival_{ssgsea,ssgsea_mc_median,standardized}/forest_pathway*.pdf`, `cox_pathway_results*.tsv` (`_mv`: adjusted for tumor fraction), `km_pathway_*.pdf`, `km_pathway_denominators*.tsv` |
 | R2.9 | Target and IHC agreement within each cancer, with denominators | `Validation_Patient/{CRPC-RA,BLCA-RA}/IHC/`, `Validation_Patient/CUP/marker_AUROC.tsv` |
 | R2.M1, R2.M4 | Samples, patients and which predictions evaluate them | `Audit/cohort_routing.tsv`, `tds_split_counts.tsv`, `PHA_condition_grid.tsv`, `PHA_absent_cells.tsv`, `method_availability.tsv` |
 | R2.M2 | AUROC with patient-cluster intervals and class counts | `auroc` rows of `Benchmarking_Patient/COMPLETE/estimates.tsv`; `Validation_Patient/CUP/marker_AUROC.tsv`, `activity_patient_bootstrap.tsv` |
-| coverage | PI90 coverage by population | `Calibration/PI90Coverage/PI90_coverage.tsv`, `PI90_coverage_by_population.pdf` |
+| coverage | PI90 coverage by population | `Uncertainty/PI90Coverage/PI90_coverage.tsv`, `PI90_coverage_by_population.pdf` |
 
 ## Differences from the submitted analysis
 
@@ -559,8 +487,9 @@ Each item changes the listed outputs and nothing else.
    of the two held-out cohorts (`DepthTFx`), whose depth and tumor fraction
    are set by construction, with interval coverage and abstention beside
    ρGVW.
-4. **Panel size** replaces the CCP.31 gene-removal panel: 23 Hallmark sets of
-   exactly 200 genes instead of one signature.
+4. **Panel size** replaces the CCP.31 gene-removal panel: every Hallmark
+   program with at least 100 eligible genes instead of one signature, scored
+   as reference-standardized expression with patient-bootstrap intervals.
 5. **Gene architecture** is reported as accuracy per equal-count bin with
    patient-resampled intervals. `mRNA_size` is named exonic length (the
    submission called it coding length), and the exon share of a gene is its
@@ -575,8 +504,9 @@ Each item changes the listed outputs and nothing else.
    residue (about 1e-15) where it should be exactly 0, so the inclusive
    coverage check counted every RNA value of exactly 0 as outside the
    interval. Point predictions and every rank-based metric are unaffected.
-9. **Post-hoc calibration** is not part of the analysis: `Calibration`
-   reports diagnostics and PI90 coverage of the model as trained.
+9. **The predictive distributions are reported as trained.** `Uncertainty`
+   holds their diagnostics and the empirical coverage of the PI90; no output is
+   rescaled or adjusted after training.
 10. **Paired differential expression** blocks on patient
     (`~ 0 + visit + patient`), as Methods describe; the group-only fit is kept
     beside it with a per-gene comparison.

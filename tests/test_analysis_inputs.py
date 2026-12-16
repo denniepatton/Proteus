@@ -59,7 +59,7 @@ def test_original_depth_patients_have_measured_depth_and_tumor_fraction():
 def test_cup_populations_come_from_the_keys(tmp_path):
     from analysis import cup_analysis
 
-    prediction, aor, truth, patients, markers = cup_analysis._load_inputs(tmp_path)
+    prediction, aor, _, truth, patients, markers = cup_analysis._load_inputs(tmp_path)
     audit = pd.read_csv(tmp_path / "patient_join_audit.tsv", sep="\t", index_col=0)
     counts = pd.read_csv(tmp_path / "population_counts.tsv", sep="\t").iloc[0]
     assert counts["in_reference"] == len(audit) and counts["predicted"] == prediction.shape[1] == len(patients)

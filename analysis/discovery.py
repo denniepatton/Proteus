@@ -18,11 +18,10 @@ from analysis.analysis_utils import (
     load_palette,
     load_subtypes,
     MDN_DRAW_SEED,
-    mdn_monte_carlo_sample,
     PROJECT_ROOT,
     STANDARD_GENE_SETS,
 )
-from analysis.enrichment_utils import compute_ssgsea_score_matrix as _compute_ssgsea_score_matrix
+from analysis.program_scores import PROGRAM_SCORE_LABELS, SHORTLIST_MIN_SIZE, ProgramScores, ranking_universe, score_predictions
 from analysis.pipeline_config import (
     DISCOVERY_COHORTS as CONFIG_DISCOVERY_COHORTS,
     DISCOVERY_PROTEUS_PATHS,
@@ -30,7 +29,6 @@ from analysis.pipeline_config import (
 )
 from analysis.plot_utils import roc_gene_calling, sample_expression_kde, single_heatmap
 from analysis.common import (
-    ambiguous_genes_to_drop,
     compute_score_roc_curve,
     filter_prediction_bundle_to_samples,
     is_pluvicto_discovery_cohort,
@@ -42,20 +40,15 @@ from analysis.common import (
     report_sample_drops,
     require_existing_path,
     require_relative_input_path,
-    aor_ambiguity_band,
     section_results_dir,
     should_skip_section,
     write_run_manifest,
-    zscore_series,
 )
 from analysis.differential_expression import load_shortlist_sets, run_weighted_limma_suite
 from analysis.pam50 import run_pam50_analysis
 from analysis.pluvicto import (
     run_pluvicto_clinical_correlations,
-    run_pluvicto_shortlist_scores,
-    run_pluvicto_shortlist_scores_mc,
-    run_pluvicto_ssgsea,
-    run_pluvicto_ssgsea_mc,
+    score_pluvicto_programs,
     run_pluvicto_survival,
     select_pluvicto_baseline_samples,
 )
@@ -144,50 +137,6 @@ def _run_discovery_cohort(
         sub_dict = subtypes_df["subtype"].to_dict() if subtypes_df is not None and "subtype" in subtypes_df.columns else None
         analysis_data = prepare_proteus_analysis_bundle(full_data)
         pred = analysis_data["pred_wide"]
-        activity_odds_ratio_wide = analysis_data.get("activity_odds_ratio_wide")
-
-        # --dim_ambiguous: drop genes that are AOR-ambiguous in a majority of
-        # samples from the prediction table before any Discovery_Patient analysis
-        # (limma, ssGSEA, PAM50, survival, clinical). The band is the run's
-        # |AOR| band (--aor_threshold), matching the scatter dim/hollow semantics.
-        ambiguous_drop_index = pd.Index([])
-        if args.dim_ambiguous:
-            ambiguous_lower, ambiguous_upper = aor_ambiguity_band(
-                activity_odds_ratio_available=activity_odds_ratio_wide is not None,
-                report_context=f"Discovery_Patient {cohort} gene drop",
-                dim_ambiguous=args.dim_ambiguous,
-            )
-            ambiguous_drop_index = ambiguous_genes_to_drop(
-                activity_odds_ratio_wide,
-                list(pred.columns),
-                lower_threshold=ambiguous_lower,
-                upper_threshold=ambiguous_upper,
-            )
-            if len(ambiguous_drop_index) > 0:
-                pred = pred.drop(index=ambiguous_drop_index, errors="ignore")
-                print(
-                    f"    --dim_ambiguous: dropped {len(ambiguous_drop_index)} AOR-ambiguous genes "
-                    f"(majority of samples inside band) → {pred.shape[0]} genes retained for downstream analyses"
-                )
-            elif activity_odds_ratio_wide is None:
-                print("    --dim_ambiguous: no activity odds ratio surface available; no genes dropped")
-
-        # Build MC draws if MDN params available
-        mc_draws: Optional[List[pd.DataFrame]] = None
-        has_mdn = all(full_data.get(k) is not None for k in (
-            "p0_wide", "pi_gamma_wide", "pi_normal_wide",
-            "gamma_beta_wide", "normal_mean_wide", "normal_stdev_wide"))
-        if has_mdn:
-            mc_draws = mdn_monte_carlo_sample(
-                full_data["p0_wide"], full_data["pi_gamma_wide"],
-                full_data["pi_normal_wide"], full_data["gamma_beta_wide"],
-                full_data["normal_mean_wide"], full_data["normal_stdev_wide"],
-                M=args.montecarlo_draws, seed=MDN_DRAW_SEED)
-
-        # Keep MC draws gene-aligned with the (possibly ambiguity-filtered) means
-        # so MC-median ssGSEA scores the same gene universe as the raw pass.
-        if len(ambiguous_drop_index) > 0 and mc_draws is not None:
-            mc_draws = [draw.drop(index=ambiguous_drop_index, errors="ignore") for draw in mc_draws]
 
         model_out = cohort_out if model_name == "Proteus" else ensure_dir(os.path.join(cohort_out, model_name))
         print(f"    {model_name}: {pred.shape[0]} genes × {pred.shape[1]} samples")
@@ -234,57 +183,20 @@ def _run_discovery_cohort(
 
         # --- CRPC-Pluvicto: baseline-only split analyses ---
         if is_pluvicto_discovery_cohort(cohort):
-            # _raw Hallmark + shortlist scores + survival
-            ssgsea_raw = run_pluvicto_ssgsea(
-                pred, model_out, args.overwrite, tag="_raw")
-            shortlist_raw = run_pluvicto_shortlist_scores(
-                pred, model_out, args.overwrite, tag="_raw")
-            run_pluvicto_survival(
-                pred,
-                ssgsea_raw,
-                shortlist_raw,
-                model_out,
-                args.overwrite,
-                args.minimum_tfx,
-                tag="_raw",
+            hallmark_scores, shortlist_scores = score_pluvicto_programs(
+                pred, analysis_data, model_out, n_draws=args.montecarlo_draws,
             )
-            run_pluvicto_clinical_correlations(
-                pred,
-                model_out,
-                args.overwrite,
-                shortlist_scores=shortlist_raw,
-                hallmark_scores=ssgsea_raw,
-                subtypes_df=subtypes_df,
-                cohort_label=cohort,
-            )
-
-            # MC draws yield both q5/q95 score intervals and the median-of-draws
-            # (q50) point scores; the latter feed a second survival /
-            # clinical-correlation pass so every raw ssGSEA-driven analysis has a
-            # quantile-consistent full-distribution-aware counterpart.
-            if mc_draws is not None:
-                ssgsea_mcmedian, _, _ = run_pluvicto_ssgsea_mc(
-                    mc_draws, model_out, args.overwrite)
-                shortlist_mcmedian, _, _ = run_pluvicto_shortlist_scores_mc(
-                    mc_draws, model_out, args.overwrite)
+            # Survival and the clinical correlations are run on each of the three scores of a program.
+            for score_name, score_label in PROGRAM_SCORE_LABELS.items():
+                hallmark, shortlist = hallmark_scores.tables().get(score_name), shortlist_scores.tables().get(score_name)
+                if hallmark is None or shortlist is None:
+                    continue
                 run_pluvicto_survival(
-                    pred,
-                    ssgsea_mcmedian,
-                    shortlist_mcmedian,
-                    model_out,
-                    args.overwrite,
-                    args.minimum_tfx,
-                    tag="_mcmedian",
+                    pred, hallmark, shortlist, model_out, args.overwrite, args.minimum_tfx, tag=f"_{score_name}",
                 )
                 run_pluvicto_clinical_correlations(
-                    pred,
-                    model_out,
-                    args.overwrite,
-                    shortlist_scores=shortlist_mcmedian,
-                    hallmark_scores=ssgsea_mcmedian,
-                    subtypes_df=subtypes_df,
-                    cohort_label=cohort,
-                    tag="_mcmedian",
+                    pred, model_out, args.overwrite, shortlist_scores=shortlist, hallmark_scores=hallmark,
+                    subtypes_df=subtypes_df, cohort_label=cohort, score_label=score_label, tag=f"_{score_name}",
                 )
 
 
@@ -295,7 +207,6 @@ _NEPC_ROC_UNKNOWN_TOKENS = {"UNKNOWN", "UNKOWN", "NAN", ""}
 # (NE-positive); DNPC (double-negative) lacks the NE program and stays NE-negative.
 _NEPC_ROC_NE_POSITIVE_TOKENS = {"NEPC", "AMPC"}
 _NEPC_ROC_PURE_TOKENS = {"ARPC", "NEPC"}
-_NEPC_ROC_MC_SEED = 42
 
 
 def _subtype_nepc_flag(subtype_text: object) -> Optional[int]:
@@ -388,88 +299,51 @@ def _nepc_cohort_mdn_bundle(cohort: str, minimum_tfx: float) -> Dict[str, Any]:
     raise ValueError(f"Unsupported NEPC ROC cohort: {cohort}")
 
 
-def _ne_minus_ar_composite(ne_scores: pd.Series, ar_scores: pd.Series) -> pd.Series:
-    """Cohort-relative z(NE) - z(AR) composite over the shared samples.
+def _ne_ar_scores(bundle: Dict[str, Any], n_draws: int) -> ProgramScores:
+    """NE.10 and AR.10 scores of one cohort's predictions, ranked over every gene predicted for all of its samples."""
+    shortlist_sets = load_shortlist_sets()
+    missing = [name for name in ("NE.10", "ARG.10") if name not in shortlist_sets]
+    if missing:
+        raise ValueError(f"Shortlist GMT is missing the required gene sets {missing}")
+    gene_sets = {"NE.10": shortlist_sets["NE.10"], "AR.10": shortlist_sets["ARG.10"]}
+    pred_wide = bundle["pred_wide"]
+    return score_predictions(
+        pred_wide, gene_sets, ranking_universe(pred_wide), SHORTLIST_MIN_SIZE,
+        mdn_tables=bundle, n_draws=n_draws, seed=MDN_DRAW_SEED,
+    )
 
-    Each score is standardized across the supplied (cohort) samples so the
-    subtraction folds in both "NE-like" and "not AR-like" on a common scale.
+
+def _ne_minus_ar(scores: ProgramScores) -> pd.Series:
+    """NE.10 minus AR.10 standardized expression score: positive is NE-like, negative AR-like.
+
+    Both terms are in s.d. units of the TDS patient reference, so the
+    difference needs no scaling on the samples being classified.
     """
-    shared = ne_scores.index.intersection(ar_scores.index)
-    if len(shared) == 0:
-        return pd.Series(dtype="float64")
-    return zscore_series(ne_scores.loc[shared]) - zscore_series(ar_scores.loc[shared])
-
-
-def _ne_ar_mc_medians(
-    mc_draws: List[pd.DataFrame],
-    ne_sets: Dict[str, List[str]],
-    ar_sets: Dict[str, List[str]],
-) -> Tuple[Optional[pd.Series], Optional[pd.Series], Optional[pd.Series]]:
-    """Single ssGSEA pass per draw -> (NE median, AR median, composite median).
-
-    NE.10 and AR.10 are scored once per draw.  The NE.10 and AR.10 point estimates
-    are the across-draw medians of their ssGSEA scores, while the composite is the
-    per-draw z(NE)-z(AR) reduced by the across-draw median so every MC point
-    estimate stays quantile-consistent with the full-distribution scoring.
-    """
-    combined = {**ne_sets, **ar_sets}
-    ne_name = next(iter(ne_sets))
-    ar_name = next(iter(ar_sets)) if ar_sets else None
-    ne_cols: List[pd.Series] = []
-    ar_cols: List[pd.Series] = []
-    composite_cols: List[pd.Series] = []
-    for draw in mc_draws:
-        score_matrix = _compute_ssgsea_score_matrix(draw, combined, min_size=3)
-        if score_matrix.empty or ne_name not in score_matrix.index:
-            continue
-        ne_series = pd.to_numeric(score_matrix.loc[ne_name], errors="coerce")
-        ne_series.index = [str(sample) for sample in ne_series.index]
-        ne_cols.append(ne_series)
-        if ar_name is not None and ar_name in score_matrix.index:
-            ar_series = pd.to_numeric(score_matrix.loc[ar_name], errors="coerce")
-            ar_series.index = [str(sample) for sample in ar_series.index]
-            ar_cols.append(ar_series)
-            composite_cols.append(_ne_minus_ar_composite(ne_series, ar_series))
-    ne_median = pd.concat(ne_cols, axis=1).median(axis=1) if ne_cols else None
-    ar_median = pd.concat(ar_cols, axis=1).median(axis=1) if ar_cols else None
-    composite_median = pd.concat(composite_cols, axis=1).median(axis=1) if composite_cols else None
-    return ne_median, ar_median, composite_median
+    return scores.standardized.loc["NE.10"] - scores.standardized.loc["AR.10"]
 
 
 def _run_nepc_detection_roc(out_dir: str, args: argparse.Namespace) -> None:
-    """NE-detection ROC across CRPC cohorts for NE.10 and the AR/NE composite.
+    """NE-detection ROC across CRPC cohorts for NE.10 and the NE-minus-AR composite.
 
-    Two score families are plotted: the NE.10 ssGSEA score, and the cohort-relative
-    composite ``z(NE.10) - z(AR.10)`` which folds in "not AR-like".  Each family is
-    plotted for two point estimates (raw prediction means and MC-median draws) and
-    two truth encodings: the full ``all`` truth (NE-like vs not, AMPC double-positive
-    and DNPC double-negative) and a ``pure`` truth restricted to pure ARPC vs pure
-    NEPC samples (mixed / AMPC / DNPC dropped).
+    NE.10 is drawn for each of its three scores (ssGSEA enrichment of the
+    predicted means, its median over draws, the standardized expression
+    score); the composite is the NE.10 minus AR.10 standardized score, which
+    folds in "not AR-like". Each is drawn for two truth encodings: ``all``
+    (NE-like vs not, AMPC double-positive and DNPC double-negative) and
+    ``pure`` (pure ARPC vs pure NEPC; mixed, AMPC and DNPC dropped).
     """
     roc_dir = ensure_dir(os.path.join(out_dir, "NEPC_Detection_ROC"))
-    pdf_paths: Dict[Tuple[str, str, str], str] = {}
-    for score_kind, kind_stem in (("ne10", ""), ("composite", "composite_")):
-        for truth_set, truth_stem in (("all", ""), ("pure", "pure_")):
-            for variant in ("raw", "mc_median"):
-                stem = f"nepc_detection_roc_{kind_stem}{truth_stem}{variant}"
-                pdf_paths[(score_kind, truth_set, variant)] = os.path.join(roc_dir, stem)
+    kind_titles = {**{name: f"NE.10 {label}" for name, label in PROGRAM_SCORE_LABELS.items()}, "composite": "NE.10 \u2212 AR.10 standardized expression score"}
+    pdf_paths: Dict[Tuple[str, str], str] = {}
+    for score_kind in kind_titles:
+        for truth_set, truth_stem in (("all", ""), ("pure", "_pure")):
+            pdf_paths[(score_kind, truth_set)] = os.path.join(roc_dir, f"nepc_detection_roc_{score_kind}{truth_stem}")
     if not args.overwrite and all(os.path.exists(f"{p}.pdf") for p in pdf_paths.values()):
         return
 
-    print("\n  ── NEPC-detection ROC (NE.10 + z(NE)-z(AR)) ──")
-    shortlist_sets = load_shortlist_sets()
-    if "NE.10" not in shortlist_sets:
-        raise ValueError("Shortlist GMT is missing the required 'NE.10' gene set")
-    if "ARG.10" not in shortlist_sets:
-        raise ValueError("Shortlist GMT is missing the required 'ARG.10' gene set")
-    ne_sets = {"NE.10": shortlist_sets["NE.10"]}
-    ar_sets = {"AR.10": shortlist_sets["ARG.10"]}
-    combined_sets = {**ne_sets, **ar_sets}
-
+    print("\n  ── NEPC-detection ROC (NE.10 and NE.10 − AR.10) ──")
     truth_set_titles = {"all": "all subtypes", "pure": "pure ARPC vs NEPC"}
-    variant_titles = {"raw": "raw scores", "mc_median": "MC median"}
-    kind_titles = {"ne10": "NE.10", "composite": "z(NE.10)-z(AR.10)"}
-    curves: Dict[Tuple[str, str, str], Dict[str, Tuple]] = {key: {} for key in pdf_paths}
+    curves: Dict[Tuple[str, str], Dict[str, Tuple]] = {key: {} for key in pdf_paths}
     input_rows: List[Dict[str, Any]] = []
     summary_rows: List[Dict[str, Any]] = []
 
@@ -487,60 +361,26 @@ def _run_nepc_detection_roc(out_dir: str, args: argparse.Namespace) -> None:
             print(f"    [skip] {cohort}: no predictions available")
             continue
 
-        raw_matrix = _compute_ssgsea_score_matrix(pred_wide, combined_sets, min_size=3)
-        if raw_matrix.empty or "NE.10" not in raw_matrix.index:
-            print(f"    [skip] {cohort}: NE.10 raw score unavailable")
-            continue
-        ne10_raw = pd.to_numeric(raw_matrix.loc["NE.10"], errors="coerce")
-        ne10_raw.index = [str(sample) for sample in ne10_raw.index]
-        composite_raw: Optional[pd.Series] = None
-        if "AR.10" in raw_matrix.index:
-            ar10_raw = pd.to_numeric(raw_matrix.loc["AR.10"], errors="coerce")
-            ar10_raw.index = [str(sample) for sample in ar10_raw.index]
-            composite_raw = _ne_minus_ar_composite(ne10_raw, ar10_raw)
-
-        mc_draws = mdn_monte_carlo_sample(
-            bundle["p0_wide"],
-            bundle["pi_gamma_wide"],
-            bundle["pi_normal_wide"],
-            bundle["gamma_beta_wide"],
-            bundle["normal_mean_wide"],
-            bundle["normal_stdev_wide"],
-            M=args.montecarlo_draws,
-            seed=_NEPC_ROC_MC_SEED,
-        )
-        ne10_mc, _, composite_mc = _ne_ar_mc_medians(mc_draws, ne_sets, ar_sets)
-        if ne10_mc is None or ne10_mc.empty:
-            print(f"    [skip] {cohort}: NE.10 MC score unavailable")
-            continue
-
-        # ssGSEA / MC scores are independent of the truth encoding, so compute
-        # them once per cohort and reuse them across both truth sets.
-        score_by_key: Dict[Tuple[str, str], Optional[pd.Series]] = {
-            ("ne10", "raw"): ne10_raw,
-            ("ne10", "mc_median"): ne10_mc,
-            ("composite", "raw"): composite_raw,
-            ("composite", "mc_median"): composite_mc,
-        }
+        # The scores do not depend on the truth encoding: one pass per cohort serves both.
+        scores = _ne_ar_scores(bundle, args.montecarlo_draws)
+        score_by_kind: Dict[str, pd.Series] = {name: table.loc["NE.10"] for name, table in scores.tables().items() if name in PROGRAM_SCORE_LABELS}
+        score_by_kind["composite"] = _ne_minus_ar(scores)
         for truth_set, truth in truth_by_set.items():
             if truth.empty or truth.nunique() < 2:
                 continue
-            for (score_kind, variant), score_series in score_by_key.items():
-                if score_series is None or score_series.empty:
-                    continue
+            for score_kind, score_series in score_by_kind.items():
                 shared = [str(s) for s in score_series.index if str(s) in truth.index]
                 labels = [int(truth[s]) for s in shared]
                 scores = [float(score_series[s]) for s in shared]
                 curve = compute_score_roc_curve(labels, scores)
                 if curve is None:
-                    print(f"    [skip] {cohort} ({score_kind}/{truth_set}/{variant}): insufficient labelled samples")
+                    print(f"    [skip] {cohort} ({score_kind}/{truth_set}): insufficient labelled samples")
                     continue
-                curves[(score_kind, truth_set, variant)][cohort] = curve
+                curves[(score_kind, truth_set)][cohort] = curve
                 summary_rows.append({
                     "cohort": cohort,
                     "score_kind": score_kind,
                     "truth_set": truth_set,
-                    "variant": variant,
                     "auc": float(curve[2]),
                     "n_samples": int(curve[3]),
                     "n_nepc": int(np.sum(labels)),
@@ -550,7 +390,6 @@ def _run_nepc_detection_roc(out_dir: str, args: argparse.Namespace) -> None:
                         "cohort": cohort,
                         "score_kind": score_kind,
                         "truth_set": truth_set,
-                        "variant": variant,
                         "sample": sample,
                         "nepc_present": int(label),
                         "score": float(score),
@@ -560,14 +399,14 @@ def _run_nepc_detection_roc(out_dir: str, args: argparse.Namespace) -> None:
         print("    [skip] NEPC ROC: no cohort produced a valid curve")
         return
 
-    for (score_kind, truth_set, variant), pdf_path in pdf_paths.items():
-        cohort_curves = curves[(score_kind, truth_set, variant)]
+    for (score_kind, truth_set), pdf_path in pdf_paths.items():
+        cohort_curves = curves[(score_kind, truth_set)]
         if not cohort_curves:
             continue
         roc_gene_calling(
             cohort_curves,
             pdf_path,
-            title=f"NEPC Detection — {kind_titles[score_kind]} ({variant_titles[variant]}, {truth_set_titles[truth_set]})",
+            title=f"NEPC Detection — {kind_titles[score_kind]} ({truth_set_titles[truth_set]})",
             model_order=list(_NEPC_ROC_COHORTS),
         )
     if input_rows:
@@ -623,12 +462,13 @@ def _plot_crpc_uw_phenotype_panel(
     composite_scores: pd.Series,
     name: str,
     title: str,
+    score_label: str,
 ) -> None:
-    """Four-row CRPC-UW panel: TFx, AR.10/NE.10 dual bars, z(NE)-z(AR), phenotype.
+    """Four-row CRPC-UW panel: TFx, AR.10/NE.10 dual bars, NE.10 minus AR.10, phenotype.
 
     Samples are split into ARPC / NEPC / MIXED groups (left→right) and ordered
-    high→low TFx within each group.  The composite row shows the cohort-relative
-    z(NE.10)-z(AR.10) score (positive = NE-like, negative = AR-like).  The
+    high→low TFx within each group.  The composite row shows the NE.10 minus
+    AR.10 standardized expression score (positive = NE-like, negative = AR-like).  The
     phenotype row draws a solid square per pure-subtype sample and a diagonally
     split (two-triangle) square per mixed sample, colored by the two subtypes.
     """
@@ -693,19 +533,19 @@ def _plot_crpc_uw_phenotype_panel(
     ax_tfx.spines["top"].set_visible(False)
     ax_tfx.spines["right"].set_visible(False)
 
-    # Row 2 — AR.10 / NE.10 dual bars (raw ssGSEA NES retained; a single split
+    # Row 2 — AR.10 / NE.10 dual bars (the score as it is; a single split
     # bar would require renormalizing both scores to sum to 1 and discard the
     # native NES magnitude, so paired bars are used instead).
     bar_half = 0.2
     ax_score.bar(x - bar_half, ar_vals, width=2 * bar_half, color=arpc_color, label="AR.10", edgecolor="black", linewidth=0.3)
     ax_score.bar(x + bar_half, ne_vals, width=2 * bar_half, color=nepc_color, label="NE.10", edgecolor="black", linewidth=0.3)
     ax_score.axhline(0.0, color="#444444", linewidth=0.6)
-    ax_score.set_ylabel("ssGSEA NES")
+    ax_score.set_ylabel(score_label[0].upper() + score_label[1:])
     ax_score.spines["top"].set_visible(False)
     ax_score.spines["right"].set_visible(False)
     ax_score.legend(frameon=False)
 
-    # Row 3 — cohort-relative composite z(NE.10) - z(AR.10): positive (NE-like) is
+    # Row 3 — NE.10 minus AR.10 standardized expression score: positive (NE-like) is
     # drawn in the NEPC color, negative (AR-like) in the ARPC color, so "not
     # AR-like" reinforces "NE-like" on a single diverging axis.
     composite_colors = [
@@ -713,7 +553,7 @@ def _plot_crpc_uw_phenotype_panel(
     ]
     ax_comp.bar(x, composite_vals, width=0.8, color=composite_colors, edgecolor="black", linewidth=0.3)
     ax_comp.axhline(0.0, color="#444444", linewidth=0.6)
-    ax_comp.set_ylabel("z(NE.10) − z(AR.10)")
+    ax_comp.set_ylabel("NE.10 − AR.10\n(standardized)")
     ax_comp.spines["top"].set_visible(False)
     ax_comp.spines["right"].set_visible(False)
 
@@ -747,15 +587,10 @@ def _plot_crpc_uw_phenotype_panel(
 
 
 def _run_crpc_uw_phenotype_panel(out_dir: str, args: argparse.Namespace) -> None:
-    """CRPC-UW TFx / AR.10 / NE.10 / phenotype panel (raw and MC-median variants)."""
+    """CRPC-UW TFx / AR.10 / NE.10 / phenotype panel, once per program score."""
     roc_dir = ensure_dir(os.path.join(out_dir, "NEPC_Detection_ROC"))
-    raw_pdf = os.path.join(roc_dir, "crpc_uw_phenotype_panel_raw")
-    mc_pdf = os.path.join(roc_dir, "crpc_uw_phenotype_panel_mc_median")
-    if (
-        not args.overwrite
-        and os.path.exists(f"{raw_pdf}.pdf")
-        and os.path.exists(f"{mc_pdf}.pdf")
-    ):
+    pdf_paths = {name: os.path.join(roc_dir, f"crpc_uw_phenotype_panel_{name}") for name in PROGRAM_SCORE_LABELS}
+    if not args.overwrite and all(os.path.exists(f"{path}.pdf") for path in pdf_paths.values()):
         return
 
     print("\n  ── CRPC-UW phenotype panel (TFx / AR.10 / NE.10) ──")
@@ -765,87 +600,36 @@ def _run_crpc_uw_phenotype_panel(out_dir: str, args: argparse.Namespace) -> None
         print("    [skip] CRPC-UW phenotype panel: no labelled samples")
         return
 
-    shortlist_sets = load_shortlist_sets()
-    if "ARG.10" not in shortlist_sets or "NE.10" not in shortlist_sets:
-        raise ValueError("Shortlist GMT is missing the required 'ARG.10' / 'NE.10' gene sets")
-    score_sets = {"AR.10": shortlist_sets["ARG.10"], "NE.10": shortlist_sets["NE.10"]}
-
     bundle = _nepc_cohort_mdn_bundle("CRPC-UW", args.minimum_tfx)
     pred_wide = bundle["pred_wide"]
     if pred_wide is None or pred_wide.empty:
         print("    [skip] CRPC-UW phenotype panel: no predictions available")
         return
 
-    available = {str(s) for s in pred_wide.columns}
-    records = records[records["sample"].isin(available)].reset_index(drop=True)
+    records = records[records["sample"].isin({str(sample) for sample in pred_wide.columns})].reset_index(drop=True)
     if records.empty:
         print("    [skip] CRPC-UW phenotype panel: no labelled samples have predictions")
         return
 
-    def _scores(matrix: pd.DataFrame, term: str) -> pd.Series:
-        if matrix is None or matrix.empty or term not in matrix.index:
-            return pd.Series(dtype="float64")
-        series = pd.to_numeric(matrix.loc[term], errors="coerce")
-        series.index = [str(s) for s in series.index]
-        return series
-
-    raw_matrix = _compute_ssgsea_score_matrix(pred_wide, score_sets, min_size=3)
-    mc_draws = mdn_monte_carlo_sample(
-        bundle["p0_wide"],
-        bundle["pi_gamma_wide"],
-        bundle["pi_normal_wide"],
-        bundle["gamma_beta_wide"],
-        bundle["normal_mean_wide"],
-        bundle["normal_stdev_wide"],
-        M=args.montecarlo_draws,
-        seed=_NEPC_ROC_MC_SEED,
-    )
-    # MC point estimates: median AR.10 / NE.10 ssGSEA for the dual bars, plus the
-    # per-draw z(NE)-z(AR) median for the composite row (one ssGSEA pass per draw).
-    ne_mc, ar_mc, composite_mc = _ne_ar_mc_medians(
-        mc_draws, {"NE.10": score_sets["NE.10"]}, {"AR.10": score_sets["AR.10"]}
-    )
-
-    ar_raw = _scores(raw_matrix, "AR.10")
-    ne_raw = _scores(raw_matrix, "NE.10")
-    composite_raw = _ne_minus_ar_composite(ne_raw, ar_raw)
-
-    def _as_series(series: Optional[pd.Series]) -> pd.Series:
-        return series if series is not None else pd.Series(dtype="float64")
-
-    variants = (
-        ("raw", ar_raw, ne_raw, composite_raw, raw_pdf,
-         "CRPC-UW Phenotype Panel — AR.10 / NE.10 (raw scores)"),
-        ("mc_median", _as_series(ar_mc), _as_series(ne_mc), _as_series(composite_mc), mc_pdf,
-         "CRPC-UW Phenotype Panel — AR.10 / NE.10 (MC median)"),
-    )
+    scores = _ne_ar_scores(bundle, args.montecarlo_draws)
+    composite = _ne_minus_ar(scores)
     export_rows: List[Dict[str, Any]] = []
-    plotted = False
-    for variant, ar_scores, ne_scores, composite_scores, pdf_path, title in variants:
-        if ar_scores.empty and ne_scores.empty:
-            print(f"    [skip] CRPC-UW phenotype panel ({variant}): AR.10 / NE.10 scores unavailable")
+    for score_name, table in scores.tables().items():
+        if score_name not in PROGRAM_SCORE_LABELS:
             continue
-        _plot_crpc_uw_phenotype_panel(records, ar_scores, ne_scores, composite_scores, pdf_path, title)
-        plotted = True
+        _plot_crpc_uw_phenotype_panel(
+            records, table.loc["AR.10"], table.loc["NE.10"], composite, pdf_paths[score_name],
+            f"CRPC-UW Phenotype Panel \u2014 AR.10 / NE.10 ({PROGRAM_SCORE_LABELS[score_name]})", PROGRAM_SCORE_LABELS[score_name],
+        )
         for _, row in records.iterrows():
             sample = str(row["sample"])
             export_rows.append({
-                "variant": variant,
-                "sample": sample,
-                "group": row["group"],
-                "subtypes": ",".join(row["subtypes"]),
-                "tfx": float(row["tfx"]),
-                "ar10_score": float(ar_scores.get(sample, np.nan)),
-                "ne10_score": float(ne_scores.get(sample, np.nan)),
-                "ne_minus_ar_z": float(composite_scores.get(sample, np.nan)),
+                "score": score_name, "sample": sample, "group": row["group"], "subtypes": ",".join(row["subtypes"]),
+                "tfx": float(row["tfx"]), "ar10_score": float(table.at["AR.10", sample]), "ne10_score": float(table.at["NE.10", sample]),
+                "ne_minus_ar_standardized": float(composite[sample]),
             })
-
-    if export_rows:
-        pd.DataFrame(export_rows).to_csv(
-            os.path.join(roc_dir, "crpc_uw_phenotype_panel_inputs.tsv"), sep="\t", index=False
-        )
-    if plotted:
-        print("    CRPC-UW phenotype panel plots saved")
+    pd.DataFrame(export_rows).to_csv(os.path.join(roc_dir, "crpc_uw_phenotype_panel_inputs.tsv"), sep="\t", index=False)
+    print("    CRPC-UW phenotype panel plots saved")
 
 
 def run_patient_discovery(args: argparse.Namespace) -> None:

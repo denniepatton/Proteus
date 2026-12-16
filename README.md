@@ -5,7 +5,7 @@
 Proteus predicts per-gene tumor (and background) mRNA abundance, in log₂(CPM + 1),
 as a probability distribution from standard-depth cfDNA whole-genome sequencing.
 Released weights predict directly from the outputs of
-[Triton](https://github.com/GavinHaLab/Triton); the same package compiles
+[Triton](https://github.com/denniepatton/Triton); the same package compiles
 profiles into Zarr stores, trains or fine-tunes the BioDVN model and tunes it
 with Optuna. This page covers using and retraining the tool. How the
 accompanying manuscript's models, benchmarks and figures were produced is
@@ -19,10 +19,10 @@ expression landscape hidden within.*
 ## The Pantheon
 
 Proteus is part of **The Pantheon** — a suite of cfDNA processing and analysis
-tools. [Triton](https://github.com/GavinHaLab/Triton) generates bp-resolution
+tools. [Triton](https://github.com/denniepatton/Triton) generates bp-resolution
 fragmentomic and nucleosome signal profiles from cfDNA BAM/CRAM files. Proteus
 consumes these profiles to predict tumor gene expression, while
-[Keraon](https://github.com/GavinHaLab/Keraon) uses them to predict tumor
+[Keraon](https://github.com/denniepatton/Keraon) uses them to predict tumor
 subtypes and their proportions.
 
 <img src="misc/Pantheon.png">
@@ -35,22 +35,40 @@ Python ≥ 3.10 and PyTorch ≥ 2.3. Install a PyTorch build for your platform
 ```bash
 git clone https://github.com/denniepatton/Proteus.git
 cd Proteus
-pip install -e .            # compile + predict
-pip install -e .[train]     # + training and hyperparameter search (Optuna, matplotlib)
-pip install -e .[analysis]  # + manuscript analysis, interpretation and test packages
+pip install -e .              # compile + predict
+pip install -e '.[train]'     # + training and hyperparameter search (Optuna, matplotlib)
+pip install -e '.[analysis]'  # + manuscript analysis, interpretation and test packages
 ```
 
-`environment.yml` builds the full GPU environment (CUDA 12.1 PyTorch, the R packages
+The extras are quoted because several shells (zsh among them) expand square
+brackets. `environment.yml` builds the full GPU environment (CUDA 12.1 PyTorch, the R packages
 used by the analyses, and Proteus with all extras): `micromamba create -f environment.yml`.
 
 Training requires an NVIDIA GPU (≥ 11 GB; tested on RTX 2080 Ti and L40S).
 Prediction runs on a GPU when available and otherwise on CPU.
 
+## Which model to use
+
+| Intended use | Model |
+|---|---|
+| Predict expression in new cfDNA samples | `production_model` (the default) |
+| Reproduce the manuscript's held-out predictions | `manuscript_model` |
+| Reproduce the manuscript's cross-validation predictions | the TDS fold model that held the sample out (`CV-fold_<k>/final_model.pt` of `train_final.sh tds-cv`) |
+| Evaluate a cohort that production training includes | the leave-one-cohort-out model that never saw it (`CV-fold_<k>/final_model.pt` of `train_final.sh production-cv`) |
+
+The first two are released in `trained_models/`. The fold models are not
+shipped; [Training](#training) gives the commands that produce them. A model
+must not be scored on patients it was trained on.
+
 ## Quick start
+
+[examples/minimal_inference/](examples/minimal_inference/) holds one cfDNA sample
+cut down to 131 genes with its expected predictions: two commands check an
+installation in a few seconds.
 
 To predict expression for your own cfDNA samples:
 
-1. Run [Triton](https://github.com/GavinHaLab/Triton) on each GC-bias-corrected
+1. Run [Triton](https://github.com/denniepatton/Triton) v2.1.0 on each GC-bias-corrected
    BAM/CRAM in both modes described under [Inputs](#inputs).
 2. Describe the samples in a dataset YAML, compile them and predict with the
    released production model:
@@ -71,6 +89,10 @@ To predict expression for your own cfDNA samples:
    python -m proteus predict --dataset my_cohort.yaml --zarr-dir /scratch/proteus_zarr --out results/MyCohort
    ```
 
+   `predict` reads the stores with as many data-loader workers as there are
+   CPUs available and reports the number; `--workers N` sets it (0 reads in the
+   main process). The predictions do not depend on it.
+
 3. Read `results/MyCohort/predictions_tumor.tsv`: one row per gene and sample
    with the predicted mean, its 5–95% interval and the mixture parameters (see
    [Outputs](#outputs)).
@@ -87,12 +109,29 @@ Which route fits your data:
 
 ## Inputs
 
-Proteus starts from the per-sample outputs of [Triton](https://github.com/GavinHaLab/Triton),
-which you generate from GC-bias-corrected cfDNA BAM/CRAM files beforehand:
+Proteus starts from the per-sample outputs of
+[Triton v2.1.0](https://github.com/denniepatton/Triton/releases/tag/v2.1.0), the
+release the shipped weights were trained on, which you run on each cfDNA BAM/CRAM
+beforehand, once per mode:
 
-- **TSS profiles** — Triton window mode, ±1000 bp around each MANE TSS
-  ([reference/MANE.GRCh38.v1.3_TSS.bed](reference/MANE.GRCh38.v1.3_TSS.bed)).
-- **Gene-body features** — Triton region mode over MANE transcript bodies.
+```bash
+# TSS profiles: window mode, +/-1000 bp around each MANE TSS
+python3 Triton/Triton.py --sample_name SAMPLE --input sample.bam --bias sample.GC_bias \
+    --annotation config/site_lists/MANE.GRCh38.v1.3_TSS.bed \
+    --reference_genome genome.fa --results_dir triton/TSS/results --run_mode window
+
+# Gene-body features: region mode over the MANE transcript bodies
+python3 Triton/Triton.py --sample_name SAMPLE --input sample.bam --bias sample.GC_bias \
+    --annotation config/site_lists/MANE.GRCh38.v1.3_TranscriptBodies.bed \
+    --reference_genome genome.fa --results_dir triton/GB/results --run_mode region
+```
+
+Both interval files are in the Triton repository under `config/site_lists/`; use
+them as they are, since the gene names and intervals are what the weights were
+trained on (the TSS file is also copied here as
+[reference/MANE.GRCh38.v1.3_TSS.bed](reference/MANE.GRCh38.v1.3_TSS.bed)).
+`--bias` is the sample's GC-bias file from Griffin. Triton's own README covers
+its Snakemake workflow and options.
 
 Each sample is a folder `<sample>/` containing `<sample>_TritonSignalProfiles.npz`
 and/or `<sample>_TritonFeatures.tsv`. Per gene, Proteus uses:
@@ -197,6 +236,36 @@ the file is gitignored), then the repository default:
 | Profile base directory | `--input-dir` | `PROTEUS_INPUT_DIR` | `data/inputs` |
 | Label TSVs | `--labels-dir` | `PROTEUS_LABELS_DIR` | `labels/` |
 | Gene reference | `--reference` | `PROTEUS_REFERENCE` | `reference/MANE.GRCh38.v1.3.UniversalReference.tsv` |
+
+## Program scores
+
+To score a gene program (a signature or pathway) in your predictions on a fixed
+scale, without tumor RNA or a cohort, use the standardized expression score of
+[analysis/program_scores.py](analysis/program_scores.py) (needs the `analysis`
+extra):
+
+```python
+import pandas as pd
+from analysis.program_scores import ranking_universe, score_expression
+
+predicted = pd.read_csv("results/MyCohort/predictions_tumor.tsv", sep="\t", index_col=0)
+predicted = predicted.pivot(columns="sample", values="prediction_mean")   # genes x samples
+scores = score_expression(predicted, {"AR_program": ["KLK3", "KLK2", "NKX3-1", "FKBP5", "TMPRSS2"]},
+                          ranking_universe(predicted), min_size=3)
+scores.standardized   # programs x samples, in s.d. of the reference patients
+scores.ssgsea         # ssGSEA enrichment score of the same samples
+```
+
+The standardized score is the mean over a program's genes of
+(x − mean) / max(sd, 0.5), where each gene's mean and s.d. come from the tumor
+RNA of the 50 patients of the manuscript's training set
+([reference/TDS_patient_expression_reference.tsv](reference/TDS_patient_expression_reference.tsv)).
+It reads as the program's expression relative to that reference population,
+depends on the one sample alone and works for a single new patient. The ssGSEA
+score is the raw enrichment score, also a property of one sample; unlike a
+normalised enrichment score it does not change with the other samples scored
+beside it. [analysis/README.md](analysis/README.md) (Program scores) gives the
+definitions, including the score over draws from the predictive distributions.
 
 ## Model
 
@@ -319,12 +388,12 @@ right. The report then selects the highest balanced GVW-r among trials within
 skill is still tabulated and plotted, and each trial reports
 `tumor_latent_cohort_accuracy`, the mean over folds of the cohort accuracy of a
 linear probe on its tumor latents (`latent_probe.json` in each fold).
-Correlation alone cannot penalise compression or miscalibration, and CRPS-only
+Correlation alone cannot penalise compression or a mis-sized predictive spread, and CRPS-only
 selection is not a guarantee against compression; assess continuous
-reconstruction, calibration and within-gene correlations without expression
+reconstruction, within-gene spread and within-gene correlations without expression
 cutoffs or threshold-based acceptance gates. GVW-Spearman rho and unweighted median per-gene Pearson
 and Spearman correlations are pooled out-of-fold diagnostics; CRPS skill,
-GVW-CRPS and within-gene calibration remain reported.
+GVW-CRPS and the within-gene deviation statistics remain reported.
 
 For a new experiment, a leave-one-cohort-out split over every labelled compiled
 store can be written with the command below. The released experiments use the
@@ -460,7 +529,7 @@ and `<output_dir>/report/`: `trials.tsv` and figures of the optimisation history
 PED-ANOVA parameter importance, parameter slices, per-fold objectives with the
 cross-fold rank agreement of trials, pooled per-source CRPS skill, GVW-r,
 GVW-rho, unweighted median per-gene Pearson/Spearman, GVW-CRPS, and the
-intermediate validation curves, plus within-gene calibration of the pooled
+intermediate validation curves, plus the within-gene deviation statistics of the pooled
 predictions: deviation R² (1 − Σ(dp − dy)² / Σdy² over departures from each
 gene's mean; negative means predicted departures add error) and the SD ratio of
 predicted to true within-gene spread. Every fold also writes
@@ -468,8 +537,8 @@ predicted to true within-gene spread. Every fold also writes
 per-source CRPS skill with the objective, model vs climatology CRPS, GVW-r and
 GVW-CRPS on that fold's held-out samples, whose counts are shown because a fold
 can hold only a few samples of a source), truth-vs-prediction scatters, and
-`{tumor,background}_calibration.png`: E[truth | prediction]
-against the prediction, which lies on the diagonal for a calibrated forecast,
+`{tumor,background}_conditional_means.png`: E[truth | prediction]
+against the prediction, which lies on the diagonal when the predicted mean is unbiased at every level,
 beside E[prediction | truth], which any forecast with R² < 1 flattens (regression
 to the mean; the compression a truth-vs-mean scatter shows is judged here).
 
@@ -527,8 +596,9 @@ proteus/
 ├── data/             # compile.py, store.py, splits.py, loaders.py
 ├── model/            # biodvn.py, mdn.py (mixture head, CRPS), losses.py
 └── training/         # experiment.py, trainer.py, evaluation.py, workflows.py, diagnostics.py, tuning.py, tuning_report.py
-configs/              # datasets/, experiments/ (models, ablations, the final sweeps, archive/), paths.yaml.example
-scripts/slurm/        # submit.sh, train_final.sh, predict_final.sh, tune_pool.py, tune_tds.sh, tune_production.sh, tune_smoke.sh
+configs/              # datasets/, experiments/ (models, ablations, the final sweeps), paths.yaml.example
+examples/             # minimal_inference/: one cut-down sample with its expected predictions
+scripts/              # make_minimal_example.py; slurm/: submit.sh, train_final.sh, predict_final.sh, tune_pool.py, tune_tds.sh, tune_production.sh, tune_smoke.sh
 trained_models/       # released weights (<name>.pt) with their architecture (<name>.json)
 data/ labels/ reference/   # split TSVs, expression/TFX labels, gene reference and annotations
 analysis/ interpretation/  # manuscript analyses and model interpretation (analysis/README.md)
@@ -563,9 +633,7 @@ In brief:
   analysis: the comparison with the TDS model on the same patients
   (`Validation_Patient/LeaveCohortOut`).
 - The two models share one architecture (latent 64, dropout 0.25) and differ only
-  in their training set and learning rate. Earlier sweeps and checks are kept,
-  unloadable by the current schema, under
-  [configs/experiments/archive/](configs/experiments/archive/).
+  in their training set and learning rate.
 - Each released model is the full-training run of its experiment
   (`results_training/proteus_<name>-model/full_train/`).
 

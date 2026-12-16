@@ -21,7 +21,7 @@ import pandas as pd
 
 __all__ = [
     "PROJECT_ROOT", "TDS_SPLIT_PATH", "TDS_CV_DIR", "TDS_FOLDS", "PHA_METRICS_PATH",
-    "CRPC_RA_PLUVICTO_KEY_PATH", "WGS_DEPTH_PATH", "load_wgs_depth", "PATIENT_BENCHMARK_COHORTS", "HELD_OUT_PATIENT_COHORTS", "PDX_TRAINING_COHORTS", "ELIGIBILITY",
+    "CRPC_RA_PLUVICTO_KEY_PATH", "WGS_DEPTH_PATH", "load_wgs_depth", "PATIENT_BENCHMARK_COHORTS", "HELD_OUT_PATIENT_COHORTS", "PDX_TRAINING_COHORTS", "PATIENT_TRAINING_COHORTS", "TUMOR_TRAINING_COHORTS", "ELIGIBILITY",
     "Condition", "Eligibility", "parse_condition", "canonical_sample_id", "patient_unit",
     "phs_parent", "load_tds_split", "training_units", "load_pha_metrics", "condition_table",
     "load_crpc_ra_pluvicto_key", "reserved_crpc_ra_patients", "routing_table",
@@ -41,6 +41,9 @@ PATIENT_BENCHMARK_COHORTS = ("CRPC-WCDT", "BLCA-RA")
 # Every patient cohort with tumor RNA that no TDS model trained on; the comparator methods were run on the first two only.
 HELD_OUT_PATIENT_COHORTS = (*PATIENT_BENCHMARK_COHORTS, "CUP")
 PDX_TRAINING_COHORTS = ("PC-PDX", "SCLC-PDX")
+PATIENT_TRAINING_COHORTS = ("CRPC-RA", "SCLC")
+# TDS cohorts whose samples carry their own tumor RNA label.
+TUMOR_TRAINING_COHORTS = (*PATIENT_TRAINING_COHORTS, *PDX_TRAINING_COHORTS)
 # The PHS sample names carry a typo of one xenograft line.
 _PHS_PDX_NAME_FIXES = {"DIVE_CDX172": "DIVE_CDX17"}
 
@@ -148,9 +151,15 @@ def load_tds_split(path: Path = TDS_SPLIT_PATH) -> pd.DataFrame:
 
 
 def training_units(split: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-    """One row per independent TDS training unit with its own tumor RNA (mixtures excluded)."""
+    """One row per independent TDS training unit with its own tumor RNA.
+
+    Mixtures repeat their parent's RNA and healthy donors have no tumor RNA
+    (their label is the background), so neither enters a tumor-expression
+    reference.
+    """
     split = load_tds_split() if split is None else split
-    return split.loc[~split["derived"], ["Cohort", "Sample", "Fold", "unit"]].reset_index(drop=True)
+    eligible = ~split["derived"] & split["Cohort"].isin(TUMOR_TRAINING_COHORTS)
+    return split.loc[eligible, ["Cohort", "Sample", "Fold", "unit"]].reset_index(drop=True)
 
 
 def load_pha_metrics(path: Path = PHA_METRICS_PATH) -> pd.DataFrame:

@@ -986,12 +986,6 @@ def _coerce_attribution_batch(batch_attr: Any) -> List[np.ndarray]:
     raise TypeError(f'Unsupported attribution batch type: {type(batch_attr)!r}')
 
 
-def _canonicalize_attribution_method(method: str) -> str:
-    """Map user-facing method names onto internal attribution backends."""
-    if method in ('shap', 'deep_shap'):
-        return 'shap'
-    return method
-
 def _run_attribution(
     model: BioDVN,
     test_tensors: Tuple[torch.Tensor, ...],
@@ -1008,7 +1002,7 @@ def _run_attribution(
         model: Trained BioDVN in eval mode.
         test_tensors: 5-tuple of test input tensors.
         baseline_tensors: 5-tuple of baseline (background) tensors.
-        method: ``'shap'``/``'deep_shap'``, ``'integrated_gradients'``, or
+        method: ``'shap'`` (expected-gradients SHAP), ``'integrated_gradients'``, or
             ``'gradient_shap'``.
         n_steps: Number of interpolation steps (IntegratedGradients) or
             samples (SHAP expected gradients / GradientShap).
@@ -1023,7 +1017,6 @@ def _run_attribution(
         List of 5 numpy arrays (one per input group) with the same shape as
         the corresponding test tensors.
     """
-    method = _canonicalize_attribution_method(method)
 
     device = next(model.parameters()).device
     if method == 'shap':
@@ -2453,7 +2446,6 @@ def dynamic_gene_baseline_analysis(
     min_depth: float = 10.0,
 ) -> None:
     """Analyze within-gene dynamics relative to truth-based same-gene baselines."""
-    method = _canonicalize_attribution_method(method)
 
     dynamic_folder = None
     if folder_path is not None:
@@ -3992,7 +3984,7 @@ def attribution_analysis(
         data: Full dataset dict from :func:`load_interpretation_data`.
         background_size: Number of genes for the attribution baseline.
         test_size: Number of genes for the test set.
-        method: ``'shap'``/``'deep_shap'``, ``'integrated_gradients'``, or
+        method: ``'shap'`` (expected-gradients SHAP), ``'integrated_gradients'``, or
             ``'gradient_shap'``.
         n_steps: Interpolation steps (IG), samples (SHAP expected gradients /
             GradientShap).
@@ -4029,11 +4021,10 @@ def attribution_analysis(
     print(f'  Background: {bg_tensors[0].shape[0]} genes')
     print(f'  Test: {test_tensors[0].shape[0]} genes')
     print('  Background/test gene sets are disjoint')
-    canonical_method = _canonicalize_attribution_method(method)
-    if canonical_method == 'shap':
+    if method == 'shap':
         print('  Method: shap (expected gradients)')
     else:
-        print(f'  Method: {canonical_method} (n_steps={n_steps})')
+        print(f'  Method: {method} (n_steps={n_steps})')
 
     bg_predictions = _predict_tumor_expression(
         model,
@@ -4079,7 +4070,7 @@ def attribution_analysis(
         test_predictions,
         reference_output,
         folder_path,
-        method=canonical_method,
+        method=method,
     )
 
     print('  Testing TFX-conditioned input focus...')

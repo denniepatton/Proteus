@@ -54,6 +54,7 @@ __all__ = [
     'enrichment_dot_plot',
     'forest_plot',
     'panel_size_curves',
+    'value_heatmaps',
     'gene_target_scatter',
     'inactive_confidence_threshold_plot',
     'interval_forest',
@@ -3932,8 +3933,8 @@ def panel_size_curves(
     """A score's agreement with its full-panel reference against panel size, one strip per condition.
 
     ``table`` needs ``panel``, ``estimate`` and the band ``band_low`` /
-    ``band_high``: the spread over the gene sets scored, which is not a
-    confidence interval of the line.
+    ``band_high``; what the band is (an interval, a spread) is the caller's
+    to state in ``ylabel``.
     """
     positions = {panel: index for index, panel in enumerate(panel_order)}
     colours = dict(zip(series_order, ("#8F8F8F", "#1F78B4", "#D95F02")))
@@ -3953,6 +3954,45 @@ def panel_size_curves(
     axes[0][0].set_ylabel(ylabel)
     fig.supxlabel("Genes in panel", fontsize=11, y=-0.02)
     _figure_legend(fig, axes.ravel())
+    if title:
+        fig.suptitle(title, fontsize=12, fontweight="bold")
+    _save_with_table(fig, table, name)
+
+
+def value_heatmaps(
+    panels: Mapping[str, pd.DataFrame], name: str, table: pd.DataFrame, *, limit: float, colorbar_label: str,
+    xlabel: str = "", annotate: bool = True, title: str = "",
+) -> None:
+    """Heat maps of signed values side by side on one diverging scale centred at zero.
+
+    ``panels`` maps each panel's title to a rows x columns table; the panels
+    share their rows. Colours saturate at +/- ``limit`` while a cell's
+    annotation gives its value, so a value beyond the scale is still read.
+    ``table`` is the long form written beside the figure.
+    """
+    frames = list(panels.values())
+    n_rows, n_columns = frames[0].shape
+    fig, axes = plt.subplots(
+        1, len(frames), figsize=(0.62 * n_columns * len(frames) + 4.5, max(3.0, 0.27 * n_rows + 2.0)), sharey=True, squeeze=False,
+        layout="constrained",
+    )
+    image = None
+    for ax, (panel_title, frame) in zip(axes[0], panels.items()):
+        values = frame.to_numpy(dtype=float)
+        image = ax.imshow(np.ma.masked_invalid(values), cmap="RdBu_r", vmin=-limit, vmax=limit, aspect="auto")
+        ax.set_facecolor("#D9D9D9")
+        ax.set_xticks(range(frame.shape[1]))
+        ax.set_xticklabels([str(column) for column in frame.columns], fontsize=8)
+        ax.set_yticks(range(frame.shape[0]))
+        ax.set_yticklabels([str(row) for row in frame.index], fontsize=8)
+        ax.set_title(str(panel_title), fontsize=10)
+        ax.set_xlabel(xlabel, fontsize=9)
+        if annotate:
+            for (row, column), value in np.ndenumerate(values):
+                if np.isfinite(value):
+                    ax.text(column, row, f"{value:.2f}", ha="center", va="center", fontsize=7, color="white" if abs(value) > 0.6 * limit else "black")
+    colorbar = fig.colorbar(image, ax=axes.ravel().tolist(), shrink=0.8, pad=0.02)
+    colorbar.set_label(colorbar_label, fontsize=8)
     if title:
         fig.suptitle(title, fontsize=12, fontweight="bold")
     _save_with_table(fig, table, name)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -12,20 +13,18 @@ import pandas as pd
 from analysis.analysis_utils import (
     compute_cox_multivariate,
     compute_cox_univariate,
-    compute_geneset_score,
     compute_logrank_p,
     ensure_dir,
     extract_pluvicto_patient_id,
-    gene_list_available,
-    get_gene_list,
     load_pluvicto_clinical,
     load_pluvicto_outcomes,
+    MDN_DRAW_SEED,
     PROJECT_ROOT,
-    STANDARD_GENE_SETS,
+)
+from analysis.program_scores import (
+    HALLMARK_MIN_SIZE, SHORTLIST_MIN_SIZE, ProgramScores, floor_sensitivity, ranking_universe, score_predictions, write_score_tables,
 )
 from analysis.enrichment_utils import (
-    aggregate_ssgsea_score_matrices as _aggregate_ssgsea_score_matrices,
-    compute_ssgsea_score_matrix as _compute_ssgsea_score_matrix,
     load_gmt as _load_gmt,
 )
 from analysis.plot_utils import clinical_correlation_scatter, kaplan_meier_plot
@@ -41,10 +40,7 @@ from analysis.differential_expression import GSEA_HALLMARK_GMT, load_shortlist_s
 
 __all__ = [
     'run_pluvicto_clinical_correlations',
-    'run_pluvicto_shortlist_scores',
-    'run_pluvicto_shortlist_scores_mc',
-    'run_pluvicto_ssgsea',
-    'run_pluvicto_ssgsea_mc',
+    'score_pluvicto_programs',
     'run_pluvicto_survival',
     'select_pluvicto_baseline_samples',
 ]
@@ -62,186 +58,30 @@ _PLUVICTO_CTDNA_Q_PATH = PROJECT_ROOT / "reference" / "all_samples_TFx_ctDNAq.cs
 # Discovery_Patient: CRPC-Pluvicto ssGSEA + survival + clinical
 # ---------------------------------------------------------------------------
 
-def run_pluvicto_ssgsea(
+def score_pluvicto_programs(
     pred: pd.DataFrame,
+    mdn_tables: Dict[str, Any],
     model_out: str,
-    overwrite: bool,
-    tag: str = "",
-) -> Optional[pd.DataFrame]:
-    """Run ssGSEA (Hallmark) on per-sample Pluvicto predictions.
+    *,
+    n_draws: int,
+) -> Tuple[ProgramScores, ProgramScores]:
+    """Hallmark and shortlist program scores of the cycle 1 predictions: (Hallmark, shortlist).
 
-    Parameters
-    ----------
-    tag : str
-        Suffix appended to output filenames.
-
-    Returns a pathway-score DataFrame (pathways x samples) or None.
+    There is no RNA for this cohort, so the ranking universe is every gene
+    predicted for all of its samples. Tables go to
+    ``ProgramScores/{Hallmark,Shortlist}/``.
     """
-    require_existing_path(GSEA_HALLMARK_GMT, description="Hallmark GMT")
-
-    if os.path.basename(os.path.normpath(model_out)) == "ssGSEA" and not tag:
-        ssgsea_out = ensure_dir(os.path.join(model_out, "Hallmark"))
-    else:
-        ssgsea_out = ensure_dir(os.path.join(model_out, f"ssGSEA{tag}"))
-    scores_tsv = os.path.join(ssgsea_out, f"ssgsea_hallmark_scores{tag}.tsv")
-
-    if overwrite or not os.path.exists(scores_tsv):
-        hallmark_sets = _load_gmt(GSEA_HALLMARK_GMT, description="Hallmark GMT")
-        print(f"    ssGSEA Hallmark: {len(hallmark_sets)} gene sets, "
-              f"{pred.shape[1]} samples")
-        scores = _compute_ssgsea_score_matrix(pred, hallmark_sets, min_size=10)
-        if scores.empty:
-            print("    [skip] ssGSEA Hallmark: no genes available after NaN filtering")
-            return None
-        scores.to_csv(scores_tsv, sep="\t")
-        print("    ssGSEA score matrix saved")
-    else:
-        scores = pd.read_csv(scores_tsv, sep="\t", index_col=0)
-
-    # Summary: top/bottom 5 pathways by mean NES
-    mean_nes = scores.mean(axis=1).sort_values()
-    n_show = min(5, len(mean_nes))
-    print(f"    Top {n_show} enriched: "
-          + ", ".join(mean_nes.tail(n_show).index.tolist()))
-    print(f"    Bottom {n_show} depleted: "
-          + ", ".join(mean_nes.head(n_show).index.tolist()))
-
-    return scores
-
-
-def run_pluvicto_ssgsea_mc(
-    draws: List[pd.DataFrame],
-    model_out: str,
-    overwrite: bool,
-) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame], Optional[pd.DataFrame]]:
-    """Run ssGSEA on MC draws and save median-of-draws scores plus q5/q95 intervals."""
-    require_existing_path(GSEA_HALLMARK_GMT, description="Hallmark GMT")
-
-    ssgsea_out = ensure_dir(os.path.join(model_out, "ssGSEA_score_intervals"))
-    median_tsv = os.path.join(ssgsea_out, "ssgsea_hallmark_scores_mcmedian.tsv")
-    ci_lo_tsv = os.path.join(ssgsea_out, "ssgsea_hallmark_score_ci_q5.tsv")
-    ci_hi_tsv = os.path.join(ssgsea_out, "ssgsea_hallmark_score_ci_q95.tsv")
-
-    if (
-        not overwrite
-        and os.path.exists(median_tsv)
-        and os.path.exists(ci_lo_tsv)
-        and os.path.exists(ci_hi_tsv)
+    universe = ranking_universe(pred)
+    scored = []
+    for family, gene_sets, min_size in (
+        ("Hallmark", _load_gmt(GSEA_HALLMARK_GMT, description="Hallmark GMT"), HALLMARK_MIN_SIZE),
+        ("Shortlist", load_shortlist_sets(), SHORTLIST_MIN_SIZE),
     ):
-        return (
-            pd.read_csv(median_tsv, sep="\t", index_col=0),
-            pd.read_csv(ci_lo_tsv, sep="\t", index_col=0),
-            pd.read_csv(ci_hi_tsv, sep="\t", index_col=0),
-        )
-
-    hallmark_sets = _load_gmt(GSEA_HALLMARK_GMT, description="Hallmark GMT")
-    M = len(draws)
-    print(f"    ssGSEA MC: {M} draws × {len(hallmark_sets)} gene sets")
-
-    all_scores: List[pd.DataFrame] = []
-    for i, draw in enumerate(draws):
-        scores = _compute_ssgsea_score_matrix(draw, hallmark_sets, min_size=10)
-        if scores.empty:
-            continue
-        all_scores.append(scores)
-        if (i + 1) % 10 == 0:
-            print(f"      ssGSEA MC draw {i + 1}/{M} complete")
-
-    if not all_scores:
-        print("    [skip] ssGSEA MC: no genes available after NaN filtering")
-        return None, None, None
-
-    # Stack and compute statistics
-    stacked = np.stack([s.values for s in all_scores], axis=0)  # (M, P, S)
-    median_scores = pd.DataFrame(
-        np.percentile(stacked, 50.0, axis=0),
-        index=all_scores[0].index, columns=all_scores[0].columns)
-    ci_lo = pd.DataFrame(
-        np.percentile(stacked, 5.0, axis=0),
-        index=all_scores[0].index, columns=all_scores[0].columns)
-    ci_hi = pd.DataFrame(
-        np.percentile(stacked, 95.0, axis=0),
-        index=all_scores[0].index, columns=all_scores[0].columns)
-
-    median_scores.to_csv(median_tsv, sep="\t")
-    ci_lo.to_csv(ci_lo_tsv, sep="\t")
-    ci_hi.to_csv(ci_hi_tsv, sep="\t")
-    print("    MC ssGSEA median scores + intervals saved")
-
-    return median_scores, ci_lo, ci_hi
-
-
-def run_pluvicto_shortlist_scores(
-    pred: pd.DataFrame,
-    model_out: str,
-    overwrite: bool,
-    tag: str = "",
-) -> Optional[pd.DataFrame]:
-    """Compute ARG.10 / NE.10 / CCP.31 ssGSEA score matrices for Pluvicto."""
-    shortlist_sets = load_shortlist_sets()
-    if not shortlist_sets:
-        raise ValueError("Shortlist GMT loaded successfully but no shortlist gene sets were available")
-
-    shortlist_out = ensure_dir(os.path.join(model_out, f"ShortlistScores{tag}"))
-    scores_tsv = os.path.join(shortlist_out, f"shortlist_scores{tag}.tsv")
-
-    if overwrite or not os.path.exists(scores_tsv):
-        scores = _compute_ssgsea_score_matrix(pred, shortlist_sets, min_size=3)
-        if scores.empty:
-            print(f"    [skip] Shortlist scores{tag}: no genes present in predictions")
-            return None
-        scores.to_csv(scores_tsv, sep="\t")
-        print("    Shortlist scores saved")
-    else:
-        scores = pd.read_csv(scores_tsv, sep="\t", index_col=0)
-
-    mean_scores = scores.mean(axis=1).sort_values(ascending=False)
-    print(
-        "    Shortlist mean scores: "
-        + ", ".join(f"{name}={mean_scores[name]:.3f}" for name in mean_scores.index)
-    )
-    return scores
-
-
-def run_pluvicto_shortlist_scores_mc(
-    draws: List[pd.DataFrame],
-    model_out: str,
-    overwrite: bool,
-) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame], Optional[pd.DataFrame]]:
-    """Aggregate mean-of-draws shortlist scores plus q5/q95 intervals for Pluvicto."""
-    shortlist_sets = load_shortlist_sets()
-    if not shortlist_sets:
-        print("    [skip] Shortlist MC: no shortlist sets available")
-        return None, None, None
-
-    shortlist_out = ensure_dir(os.path.join(model_out, "ShortlistScoreIntervals"))
-    median_tsv = os.path.join(shortlist_out, "shortlist_scores_mcmedian.tsv")
-    ci_lo_tsv = os.path.join(shortlist_out, "shortlist_score_ci_q5.tsv")
-    ci_hi_tsv = os.path.join(shortlist_out, "shortlist_score_ci_q95.tsv")
-
-    if (
-        not overwrite
-        and os.path.exists(median_tsv)
-        and os.path.exists(ci_lo_tsv)
-        and os.path.exists(ci_hi_tsv)
-    ):
-        return (
-            pd.read_csv(median_tsv, sep="\t", index_col=0),
-            pd.read_csv(ci_lo_tsv, sep="\t", index_col=0),
-            pd.read_csv(ci_hi_tsv, sep="\t", index_col=0),
-        )
-
-    _, median_scores, ci_lo, ci_hi = _aggregate_ssgsea_score_matrices(
-        draws, shortlist_sets, min_size=3)
-    if median_scores is None or ci_lo is None or ci_hi is None:
-        print("    [skip] Shortlist MC: no genes present in predictions")
-        return None, None, None
-
-    median_scores.to_csv(median_tsv, sep="\t")
-    ci_lo.to_csv(ci_lo_tsv, sep="\t")
-    ci_hi.to_csv(ci_hi_tsv, sep="\t")
-    print("    MC shortlist median scores + intervals saved")
-    return median_scores, ci_lo, ci_hi
+        print(f"    {family} scores: {len(gene_sets)} programs, {pred.shape[1]} samples, {len(universe):,} genes, {n_draws:,} draws")
+        scores = score_predictions(pred, gene_sets, universe, min_size, mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED)
+        write_score_tables(Path(model_out) / "ProgramScores" / family, scores, sensitivity=floor_sensitivity(pred, gene_sets, universe, min_size))
+        scored.append(scores)
+    return scored[0], scored[1]
 
 
 def _load_all_samples_tfx_ctdnaq() -> pd.DataFrame:
@@ -694,6 +534,7 @@ def run_pluvicto_clinical_correlations(
     hallmark_scores: Optional[pd.DataFrame] = None,
     subtypes_df: Optional[pd.DataFrame] = None,
     cohort_label: str = "CRPC-Pluvicto",
+    score_label: str,
     tag: str = "",
 ) -> None:
     """Scatter plots: FOLH1 vs PSMA-PET, scores vs imaging/TFx/ctDNA-Q."""
@@ -771,14 +612,7 @@ def run_pluvicto_clinical_correlations(
     if shortlist_scores is not None and "CCP.31" in shortlist_scores.index:
         ccp31_series = pd.to_numeric(shortlist_scores.loc["CCP.31"].reindex(samples), errors="coerce")
         ccp31_series.index = pids
-        ccp31_xlabel = "CCP31 ssGSEA score"
-    else:
-        ccp31_name = STANDARD_GENE_SETS.get("CCP31", "CCP31")
-        if gene_list_available(ccp31_name):
-            ccp31_genes = get_gene_list(ccp31_name)
-            ccp31_score = compute_geneset_score(pred[samples], ccp31_genes)
-            ccp31_series = pd.Series(ccp31_score.values, index=pids)
-            ccp31_xlabel = "CCP31 score (mean log₂CPM+1)"
+        ccp31_xlabel = f"CCP31 {score_label}"
 
     score_series: List[Tuple[str, str, pd.Series, str]] = []
     if ccp31_series is not None:
@@ -799,7 +633,7 @@ def run_pluvicto_clinical_correlations(
                     hallmark_term,
                     display_name,
                     hallmark_series,
-                    f"{display_name} ssGSEA NES",
+                    f"{display_name} {score_label}",
                 )
             )
 

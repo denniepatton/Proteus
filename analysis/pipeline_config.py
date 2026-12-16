@@ -22,7 +22,7 @@ SECTION_OUTPUT_DIRS: Dict[str, str] = {
     "Examples": "Examples",
     "Benchmarking_Synthetic": "Benchmarking_Synthetic",
     "Benchmarking_Patient": "Benchmarking_Patient",
-    "Calibration": "Calibration",
+    "Uncertainty": "Uncertainty",
     "Validation_PDX": "Validation_PDX",
     "Validation_Patient": "Validation_Patient",
     "Discovery_Patient": "Discovery_Patient",
@@ -84,7 +84,7 @@ VALIDATION_CUP_PATH: str = "results_holdout/BioDVN/CUP/predictions_tumor.tsv"
 
 
 # Canonical pooled TDS OOF predictions used by patient validation,
-# PDX validation, and calibration. These are the exact fold files.
+# PDX validation and the uncertainty diagnostics. These are the exact fold files.
 TDS_CV_FOLD_TUMOR_PREDICTION_PATHS: Dict[int, str] = {
     1: "results_training/proteus_tds-model/CV-fold_1/validation-fold_1_predictions_tumor.tsv",
     2: "results_training/proteus_tds-model/CV-fold_2/validation-fold_2_predictions_tumor.tsv",

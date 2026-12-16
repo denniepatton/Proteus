@@ -23,19 +23,18 @@ import pandas as pd
 from analysis import estimands as est
 from analysis import plot_utils as plots
 from analysis.analysis_utils import _mdn_activity_odds_ratio
-from analysis.cohorts import ELIGIBILITY, PATIENT_BENCHMARK_COHORTS, PHA_METRICS_PATH, TDS_SPLIT_PATH, eligible_by_tfx
+from analysis.cohorts import ELIGIBILITY, PATIENT_BENCHMARK_COHORTS, PHA_METRICS_PATH, TDS_FOLDS, TDS_SPLIT_PATH, eligible_by_tfx
 from analysis.common import RunSettings, call_gene_sets, split_statistic, warn_missing_input, write_table
 from analysis.differential_expression import GSEA_HALLMARK_GMT
-from analysis.enrichment_utils import load_gmt
 from analysis.comparators import (
     BASELINES, METHODS, Benchmark, activity_cuts, common_finite, coverage_table, load_benchmark, method_paths, method_registry_table,
-    training_expression_baseline,
+    tds_fold_prediction_path, training_expression_baseline,
 )
 from analysis.pipeline_config import BENCHMARK_COMPLETE_MODELS, BENCHMARK_SUBSET_MODELS, benchmark_model_views
 
 __all__ = [
-    "REFERENCE", "TARGET_GENES", "PANEL_SIZES", "N_GENE_ORDERS", "score_cell", "add_baselines", "nested_gene_orders",
-    "panel_scores", "panel_size_cell", "run_patient_estimates", "run_synthetic_estimates", "run_depth_tfx", "run_panel_size",
+    "REFERENCE", "TARGET_GENES", "score_cell", "add_baselines",
+    "run_patient_estimates", "run_synthetic_estimates", "run_depth_tfx",
     "run_ablations", "benchmark_inputs",
 ]
 
@@ -52,14 +51,6 @@ ALL_METHODS = tuple(model for model in BENCHMARK_COMPLETE_MODELS if model not in
 POOLED_PATIENTS = " + ".join(PATIENT_BENCHMARK_COHORTS)
 # Therapeutic targets fixed before the depth and dilution analysis was run.
 TARGET_GENES = ("STEAP1", "DLL3", "NECTIN4", "SEZ6")
-# Panel-size analysis: Hallmark sets of one size, reduced panels below the full set, and the depth it is run at.
-HALLMARK_SET_SIZE = 200
-PANEL_SIZES = (100, 50, 25, 10, 5, 1)
-N_GENE_ORDERS = 100
-PANEL_DEPTH = 30.0
-PANEL_SERIES = ("Tissue RNA, random panel", "Proteus, random panel", "Proteus, most confident genes")
-# The gene sets Proteus recovers best at original depth, shown apart from all sets.
-N_TOP_GENE_SETS = 10
 # Proteus calls gated by the activity odds ratio, named as in the benchmark confusion panels.
 _GATED = "Proteus (uncertainty-informed)"
 # Rows that summarise a condition, as opposed to the per-donor rows listed beside them.
@@ -318,7 +309,7 @@ def benchmark_inputs(group: str) -> List[Path]:
         "Patient_Estimates": _method_paths(COMPARED_METHODS, PATIENT_BENCHMARK_COHORTS),
         "Synthetic_Estimates": _method_paths(COMPARED_METHODS, ["PHS"]),
         "Patient_DepthTFx": _method_paths(ALL_METHODS, ["PHA"]),
-        "Patient_PanelSize": [GSEA_HALLMARK_GMT, *_method_paths([REFERENCE], [*PATIENT_BENCHMARK_COHORTS, "PHA"])],
+        "Patient_PanelSize": [GSEA_HALLMARK_GMT, *_method_paths([REFERENCE], ["PHA"]), *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS]],
         "Patient_Ablations": _method_paths(ABLATION_METHODS, PATIENT_BENCHMARK_COHORTS),
     }[group]
 
@@ -619,194 +610,6 @@ def run_depth_tfx(settings: RunSettings) -> List[str]:
             rows = target_table.loc[target_table["gene"].eq(gene) & ~target_table["parent_set"].eq("matched parents")]
             _plot_grid(rows, out_dir / f"target_gene_{gene}", f"{gene}: within-gene \u03c1 across patients (95% CI)")
     return notes
-
-
-def nested_gene_orders(n_genes: int, n_orders: int = N_GENE_ORDERS, seed: int = est.BOOTSTRAP_SEED) -> np.ndarray:
-    """(n_orders, n_genes) seeded gene permutations; the first k genes of an order are its panel of size k.
-
-    Panels of one order are nested by construction, and the same orders are
-    used for every sample, condition and assay.
-    """
-    rng = np.random.default_rng(seed)
-    return np.stack([rng.permutation(n_genes) for _ in range(n_orders)])
-
-
-def panel_scores(standardised: np.ndarray, orders: np.ndarray, sizes: Sequence[int]) -> np.ndarray:
-    """(n_orders, n_sizes, n_samples) mean standardised expression over the first ``size`` genes of each order.
-
-    A sample missing a member is averaged over the members it has, so a panel
-    of one gene is defined whenever that gene is.
-    """
-    finite = np.isfinite(standardised)
-    values = np.where(finite, standardised, 0.0)
-    scores = np.full((orders.shape[0], len(sizes), standardised.shape[1]), np.nan)
-    for index, order in enumerate(orders):
-        totals = np.cumsum(values[order], axis=0)
-        counts = np.cumsum(finite[order], axis=0)
-        for position, size in enumerate(sizes):
-            with np.errstate(invalid="ignore", divide="ignore"):
-                scores[index, position] = np.where(counts[size - 1] > 0, totals[size - 1] / counts[size - 1], np.nan)
-    return scores
-
-
-def _pearson_last_axis(values: np.ndarray, target: np.ndarray) -> np.ndarray:
-    """Pearson correlation along the last axis between each row of ``values`` and ``target``."""
-    paired = np.isfinite(values) & np.isfinite(target)
-    n = paired.sum(axis=-1)
-    x = np.where(paired, values, 0.0)
-    y = np.where(paired, np.broadcast_to(target, values.shape), 0.0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        x_centred = np.where(paired, x - (x.sum(axis=-1) / n)[..., None], 0.0)
-        y_centred = np.where(paired, y - (y.sum(axis=-1) / n)[..., None], 0.0)
-        r = (x_centred * y_centred).sum(axis=-1) / np.sqrt((x_centred ** 2).sum(axis=-1) * (y_centred ** 2).sum(axis=-1))
-    return np.where(n >= est.MIN_CORRELATION_N, r, np.nan)
-
-
-def panel_size_cell(
-    cell: Benchmark, member_rows: np.ndarray, centre: np.ndarray, scale: np.ndarray, orders: np.ndarray, sizes: Sequence[int],
-) -> pd.DataFrame:
-    """Agreement of reduced-panel scores of one gene set with its full-set tissue score, across the patients of one condition.
-
-    Scores are the mean expression of the panel genes after standardising
-    each gene with its mean and s.d. in the TDS training RNA, for tissue and
-    prediction alike, so a single-gene panel is defined and no test RNA sets
-    the scale. Three panels are scored at every size: tissue RNA on random
-    panels (what panel composition alone costs), Proteus on the same random
-    panels, and Proteus on its most confident genes, ranked once by the
-    median absolute activity odds ratio over the samples of the condition
-    (predictions only, never the RNA). Agreement is Pearson's r across
-    patients; donor replicate sets are scored separately and averaged.
-    """
-    truth_z = (cell.truth[member_rows] - centre[:, None]) / scale[:, None]
-    prediction_z = (cell.scores[REFERENCE][member_rows] - centre[:, None]) / scale[:, None]
-    full = panel_scores(truth_z, orders[:1], [len(member_rows)])[0, 0]
-    design = est.cluster_design(cell.samples["unit"].to_numpy(), cell.samples["stratum"].to_numpy())
-    replicates = [positions[positions >= 0] for positions in _replicate_positions(cell.samples, design).values()]
-
-    def agreement(scores: np.ndarray) -> np.ndarray:
-        """(n_orders, n_sizes) agreement with the full tissue score, averaged over donor replicate sets."""
-        values = [_pearson_last_axis(scores[:, :, columns], full[columns]) for columns in replicates if columns.size >= est.MIN_CORRELATION_N]
-        return _finite_mean(np.stack(values), axis=0) if values else np.full(scores.shape[:2], np.nan)
-
-    confidence = _finite_mean(np.abs(_mdn_activity_odds_ratio(None, None, cell.proteus["pi_normal"][member_rows])), axis=1)
-    by_confidence = np.argsort(-np.where(np.isfinite(confidence), confidence, -np.inf), kind="stable")[None, :]
-    series = {
-        PANEL_SERIES[0]: _finite_mean(agreement(panel_scores(truth_z, orders, sizes)), axis=0),
-        PANEL_SERIES[1]: _finite_mean(agreement(panel_scores(prediction_z, orders, sizes)), axis=0),
-        PANEL_SERIES[2]: agreement(panel_scores(prediction_z, by_confidence, sizes))[0],
-    }
-    return pd.DataFrame([
-        {"series": name, "panel_size": size, "agreement": float(values[position]), "n_units": len(design.clusters), "n_samples": cell.truth.shape[1]}
-        for name, values in series.items() for position, size in enumerate(sizes)
-    ])
-
-
-def _panel_conditions(samples: pd.DataFrame) -> Dict[str, Tuple[str, np.ndarray]]:
-    """Condition label -> (protocol, sample mask) at the panel depth: native tumor fraction, then each dilution from high to low."""
-    at_depth = samples["target_depth"].eq(PANEL_DEPTH).to_numpy()
-    conditions = {f"{PANEL_DEPTH:g}\u00d7, native TFx": ("native_downsampled", at_depth & samples["protocol"].eq("native_downsampled").to_numpy())}
-    diluted = at_depth & samples["protocol"].eq("PHA").to_numpy()
-    for tfx in sorted(samples.loc[diluted, "target_tfx"].dropna().unique(), reverse=True):
-        conditions[f"{PANEL_DEPTH:g}\u00d7, {100 * tfx:g}% TFx"] = ("PHA", diluted & samples["target_tfx"].eq(tfx).to_numpy())
-    return conditions
-
-
-def _original_depth_agreement(gene_sets: Mapping[str, Sequence[str]], baseline: pd.DataFrame, settings: RunSettings) -> pd.Series:
-    """Pearson's r across the pooled patients between the full-set Proteus and tissue scores of each gene set, at original depth.
-
-    Scores are standardised as in ``panel_size_cell``. This is the starting
-    agreement that dilution and smaller panels then erode, measured on
-    libraries that are not part of the panel-size conditions.
-    """
-    tissue, predicted = [], []
-    for cohort in PATIENT_BENCHMARK_COHORTS:
-        benchmark, _ = _eligible(load_benchmark(cohort, [REFERENCE], settings.cache_dir), "original")
-        if not _has_predictions(benchmark, REFERENCE):
-            return pd.Series(dtype=float)
-        tissue.append(pd.DataFrame(benchmark.truth, index=benchmark.genes, columns=benchmark.samples["unit"].to_numpy()))
-        predicted.append(pd.DataFrame(benchmark.scores[REFERENCE], index=benchmark.genes, columns=benchmark.samples["unit"].to_numpy()))
-    tissue_all, predicted_all = pd.concat(tissue, axis=1, join="inner"), pd.concat(predicted, axis=1, join="inner")
-    standardisable = set(tissue_all.index.intersection(baseline.index[baseline["sd"] > 0]))
-    agreement = {}
-    for gene_set, members in gene_sets.items():
-        members = [gene for gene in members if gene in standardisable]
-        centre, scale = baseline.loc[members, "mean"].to_numpy()[:, None], baseline.loc[members, "sd"].to_numpy()[:, None]
-        tissue_score = _finite_mean((tissue_all.loc[members].to_numpy(dtype=np.float64) - centre) / scale, axis=0)
-        predicted_score = _finite_mean((predicted_all.loc[members].to_numpy(dtype=np.float64) - centre) / scale, axis=0)
-        agreement[gene_set] = float(_pearson_last_axis(predicted_score, tissue_score))
-    return pd.Series(agreement, dtype=float)
-
-
-def run_panel_size(settings: RunSettings) -> List[str]:
-    """How agreement of a program score with tissue falls as its gene panel shrinks, by tumor fraction at 30x.
-
-    Every Hallmark set listing exactly 200 genes is scored on its usable
-    members (present in RNA and predictions, with variance in the training
-    RNA) and on panels of 100 down to 1 gene, across the patients of both
-    cohorts pooled. Lines are the median over gene sets and bands their 5th
-    to 95th percentile; random panels are averaged over the seeded gene
-    orders within a set first. The analysis is drawn for all sets and for
-    the ``N_TOP_GENE_SETS`` that Proteus recovers best at original depth
-    with the full set, where there is agreement for dilution to erode. This
-    removes genes from a score and does not pool sequencing reads.
-    """
-    out_dir = settings.section_dir("Benchmarking_Patient/PanelSize")
-    baseline = training_expression_baseline()
-    gene_sets = {name: list(dict.fromkeys(genes)) for name, genes in load_gmt(GSEA_HALLMARK_GMT, description="Hallmark GMT").items() if len(genes) == HALLMARK_SET_SIZE}
-    loaded = load_benchmark("PHA", [REFERENCE], settings.cache_dir, with_proteus_fields=True)
-    notes: List[str] = []
-    usable = loaded.genes.intersection(baseline.index[baseline["sd"] > 0])
-    membership, tables = [], []
-    cells: Dict[str, Benchmark] = {}
-    for condition, (protocol, mask) in _panel_conditions(loaded.samples).items():
-        has_prediction = mask & np.isfinite(loaded.scores[REFERENCE]).any(axis=0) if REFERENCE in loaded.scores else np.zeros_like(mask)
-        if not has_prediction.any():
-            warn_missing_input(f"Benchmarking_Patient/PanelSize {REFERENCE} samples at {condition} within PHA", method_paths(REFERENCE, "PHA")[-1])
-            notes.append(f"{condition}: no {REFERENCE} prediction")
-            continue
-        cells[condition] = _eligible(loaded.subset(has_prediction), protocol)[0]
-    original_depth = _original_depth_agreement(gene_sets, baseline, settings)
-    top_sets = list(original_depth.dropna().sort_values(ascending=False, kind="stable").index[:N_TOP_GENE_SETS])
-    if original_depth.dropna().empty:
-        notes.append(f"no original-depth {REFERENCE} predictions for both cohorts; the best-recovered sets are not drawn")
-    for gene_set, listed in gene_sets.items():
-        members = [gene for gene in listed if gene in usable]
-        membership.append({
-            "gene_set": gene_set, "n_listed": len(listed), "n_usable": len(members),
-            "original_depth_agreement": original_depth.get(gene_set, np.nan), "best_recovered": gene_set in top_sets,
-        })
-        member_rows = loaded.gene_rows(members)
-        centre = baseline["mean"].reindex(members).to_numpy(dtype=np.float64)
-        scale = baseline["sd"].reindex(members).to_numpy(dtype=np.float64)
-        orders = nested_gene_orders(len(members), N_GENE_ORDERS, settings.seed)
-        sizes = [len(members), *[size for size in PANEL_SIZES if size < len(members)]]
-        for condition, cell in cells.items():
-            table = panel_size_cell(cell, member_rows, centre, scale, orders, sizes)
-            table["panel"] = np.where(table["panel_size"] == len(members), "all", table["panel_size"].astype(str))
-            tables.append(table.assign(condition=condition, gene_set=gene_set))
-    write_table(pd.DataFrame(membership), out_dir / "gene_set_membership.tsv")
-    if not tables:
-        return notes
-    by_set = pd.concat(tables, ignore_index=True)
-    write_table(by_set, out_dir / "panel_size_by_gene_set.tsv")
-    cohorts = " and ".join(PATIENT_BENCHMARK_COHORTS)
-    views = {"panel_size": (by_set, f"{len(gene_sets)} Hallmark sets")}
-    if top_sets:
-        views["panel_size_best_recovered_sets"] = (
-            by_set.loc[by_set["gene_set"].isin(top_sets)], f"the {len(top_sets)} sets best recovered at original depth",
-        )
-    for stem, (rows, described) in views.items():
-        summary = rows.groupby(["condition", "series", "panel"], sort=False)["agreement"].agg(
-            estimate="median", band_low=lambda values: values.quantile(0.05), band_high=lambda values: values.quantile(0.95), n_gene_sets="count",
-        ).reset_index()
-        summary = summary.merge(rows.groupby("condition", sort=False)[["n_units", "n_samples"]].first().reset_index(), on="condition")
-        plots.panel_size_curves(
-            summary, str(out_dir / stem), facet="condition", facet_order=list(cells), series="series", series_order=list(PANEL_SERIES),
-            panel_order=["all", *[str(size) for size in PANEL_SIZES]],
-            ylabel="Pearson r with the full-set tissue score\n(median and 5-95% range over gene sets)",
-            title=f"Hallmark program scores by panel size \u2014 {cohorts} pooled, {described}",
-        )
-    return [*notes, f"{len(gene_sets)} Hallmark sets list {HALLMARK_SET_SIZE} genes; usable members {min(row['n_usable'] for row in membership)}-{max(row['n_usable'] for row in membership)}"]
 
 
 def run_ablations(settings: RunSettings) -> List[str]:

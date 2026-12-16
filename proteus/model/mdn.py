@@ -19,8 +19,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # Gamma shape fixed from empirical fits of RNA-seq expression distributions.
-# Trained weights assume this value; prediction intervals and any downstream
-# calibration must use the same constant.
+# Trained weights assume this value; prediction intervals and anything else
+# computed from the mixture parameters must use the same constant.
 K_GAMMA: float = 0.75
 
 # Ceiling of the log2(CPM + 1) label domain; bounds quantile bisection.

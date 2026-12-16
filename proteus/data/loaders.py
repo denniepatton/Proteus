@@ -537,13 +537,13 @@ def validation_loader(
     return _single_item_loader(dataset, seed=seed, num_workers=num_workers, prefetch_factor=4)
 
 
-def inference_loader(zarr_path: Path) -> tuple[DataLoader, list[str]]:
+def inference_loader(zarr_path: Path, num_workers: int) -> tuple[DataLoader, list[str]]:
     dataset = _InferenceDataset(zarr_path)
     loader = DataLoader(
         dataset,
         batch_size=64,
         shuffle=False,
-        num_workers=2,
+        num_workers=num_workers,
         collate_fn=_collate_inference,
         pin_memory=True,
     )

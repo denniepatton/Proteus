@@ -60,8 +60,12 @@ def _head_columns(outputs: Dict, head: str) -> Dict[str, torch.Tensor]:
 
 
 @torch.no_grad()
-def predict(model: BioDVN, zarr_paths: Sequence[Path], out_dir: Path, device: torch.device) -> None:
-    """Write ``predictions_tumor.tsv`` and ``predictions_background.tsv`` (rows: gene, one block per sample)."""
+def predict(model: BioDVN, zarr_paths: Sequence[Path], out_dir: Path, device: torch.device, workers: int) -> None:
+    """Write ``predictions_tumor.tsv`` and ``predictions_background.tsv`` (rows: gene, one block per sample).
+
+    ``workers`` is the number of data-loader processes reading each store;
+    it changes the speed of prediction, not its values.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     columns: Dict[str, Dict[str, list]] = {
         head: {name: [] for name in PREDICTION_COLUMNS} for head in ('tumor', 'background')
@@ -71,7 +75,7 @@ def predict(model: BioDVN, zarr_paths: Sequence[Path], out_dir: Path, device: to
     started = time.perf_counter()
     for index, zarr_path in enumerate(zarr_paths, 1):
         sample = zarr_path.name.removesuffix('.zarr')
-        loader, gene_names = inference_loader(zarr_path)
+        loader, gene_names = inference_loader(zarr_path, workers)
         for features in loader:
             outputs = model({key: value.to(device) for key, value in features.items()})
             for head, head_columns in columns.items():

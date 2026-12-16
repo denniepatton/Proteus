@@ -7,7 +7,7 @@ from frozen OOF outputs) to Fisher-z-transformed per-gene Pearson *r* — a
 
 Background & Rationale
 ----------------------
-The question is not "is this interval calibrated?" but rather:
+The question is not how wide an interval is but rather:
 
     For this gene, on this new cohort, how likely is Pearson *r* to be good?
 

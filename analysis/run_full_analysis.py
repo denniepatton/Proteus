@@ -42,7 +42,7 @@ from analysis.estimands import (  # noqa: E402
     set_aor_bound,
 )
 from analysis.discovery import run_patient_discovery  # noqa: E402
-from analysis.validation import run_calibration, run_examples, run_validation_patient, run_validation_pdx  # noqa: E402
+from analysis.validation import run_uncertainty, run_examples, run_validation_patient, run_validation_pdx  # noqa: E402
 
 __all__ = ['DEFAULT_ALL_GROUPS', 'GROUPS', 'main']
 
@@ -64,7 +64,7 @@ GROUPS = {
     "Examples": run_examples,
     "Benchmarking_Synthetic": run_benchmarking,
     "Benchmarking_Patient": run_benchmarking_panft,
-    "Calibration": run_calibration,
+    "Uncertainty": run_uncertainty,
     "Validation_PDX": run_validation_pdx,
     "Validation_Patient": run_validation_patient,
     "Discovery_Patient": run_patient_discovery,
@@ -122,10 +122,9 @@ def main() -> None:
     parser.add_argument(
         "--dim_ambiguous", action="store_true",
         help=(
-            "Render and exclude single-gene samples inside the AOR ambiguity band as hollow markers "
-            "(the --aor_threshold band). In Discovery_Patient this also "
-            "drops genes that are AOR-ambiguous in a majority of samples from the prediction table "
-            "before all downstream analyses (limma, ssGSEA, PAM50, survival/clinical)."
+            "In single-gene scatters, draw samples inside the AOR ambiguity band (the --aor_threshold band) as "
+            "hollow markers and leave them out of that panel's fit line and statistics. Nothing else changes: "
+            "differential expression, heatmaps and program scores always use every gene and sample."
         ),
     )
     parser.add_argument(

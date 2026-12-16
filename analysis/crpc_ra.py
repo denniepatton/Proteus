@@ -25,15 +25,13 @@ from analysis.analysis_utils import (
     load_subtypes,
     load_truth,
     MDN_DRAW_SEED,
-    mdn_monte_carlo_sample,
     MIN_CORRELATION_N,
     PROJECT_ROOT,
     read_long_matrices,
     STANDARD_GENE_SETS,
 )
-from analysis.enrichment_utils import (
-    aggregate_ssgsea_score_matrices as _aggregate_ssgsea_score_matrices,
-    compute_ssgsea_score_matrix as _compute_ssgsea_score_matrix,
+from analysis.program_scores import (
+    SHORTLIST_MIN_SIZE, ProgramScores, floor_sensitivity, ranking_universe, score_expression, score_predictions, write_score_tables,
 )
 from analysis.pipeline_config import DISCOVERY_PROTEUS_PATHS
 from analysis.plot_utils import add_tfx_size_legend, clinical_correlation_scatter, double_heatmap
@@ -59,7 +57,6 @@ from analysis.common import (
     results_root,
     warn_missing_input,
     write_table,
-    zscore_series,
 )
 from analysis.differential_expression import compare_limma_designs, load_shortlist_sets, precision_weights, run_weighted_limma_suite
 from analysis.paired_visits import run_paired_variants
@@ -76,10 +73,9 @@ __all__ = [
     'CRPC_RA_METS_METADATA_PATH',
     'CRPC_RA_PERMUTATION_RESAMPLES',
     'CRPC_RA_SHORTLIST_DISPLAY',
-    'build_mc_draws_from_mdn_tables',
     'compute_crpc_ra_shortlist_score_bundle',
     'crosscohort_score_scatter',
-    'median_shortlist_scores_from_draws',
+    'program_score_scatters',
     'paired_change_tables',
     'pluvicto_pair_table',
     'run_crpc_ra_pluvicto_vs_untreated_analysis',
@@ -719,6 +715,49 @@ def crosscohort_score_scatter(
     plt.close(fig)
 
 
+def program_score_scatters(
+    truth: ProgramScores,
+    predicted: ProgramScores,
+    sample_meta: pd.DataFrame,
+    scatter_dir: str,
+    *,
+    label: str,
+    n_draws: int,
+    overwrite: bool,
+    programs: Optional[Sequence[str]] = None,
+    **scatter_options: Any,
+) -> None:
+    """Measured against predicted score of every program, once per score: ``<program>_{ssgsea,ssgsea_mc,standardized}.pdf``."""
+    ensure_dir(scatter_dir)
+    views = [
+        ("ssgsea", truth.ssgsea, predicted.ssgsea, None, None, "ssGSEA enrichment score", "predicted means"),
+        ("standardized", truth.standardized, predicted.standardized, None, None, "standardized expression score", "predicted means"),
+    ]
+    if predicted.ssgsea_mc_median is not None:
+        views.insert(1, (
+            "ssgsea_mc", truth.ssgsea, predicted.ssgsea_mc_median, predicted.ssgsea_mc_q5, predicted.ssgsea_mc_q95,
+            "ssGSEA enrichment score", f"median of {n_draws:,} draws, 90% interval",
+        ))
+    for stem, measured, estimate, low, high, score_label, described in views:
+        for program in measured.index.intersection(estimate.index):
+            if programs is not None and program not in programs:
+                continue
+            maybe(
+                crosscohort_score_scatter,
+                overwrite,
+                measured.loc[program],
+                estimate.loc[program].dropna(),
+                sample_meta,
+                os.path.join(scatter_dir, f"{program}_{stem}"),
+                title=f"{label} \u2014 {program} {score_label} ({described})",
+                x_label=f"RNA-Seq {score_label}",
+                y_label=f"Predicted {score_label}",
+                pred_ci_lo=low.loc[program] if low is not None else None,
+                pred_ci_hi=high.loc[program] if high is not None else None,
+                **scatter_options,
+            )
+
+
 def _crpc_ra_feature_y_label(feature_name: str, *, predicted: bool) -> str:
     display_name = CRPC_RA_SHORTLIST_DISPLAY.get(
         feature_name,
@@ -740,93 +779,44 @@ def _crpc_ra_feature_display_name(feature_name: str) -> str:
     )
 
 
-def _compute_shortlist_scores_for_matrix(
-    expr_wide: pd.DataFrame,
-    sample_names: Optional[Sequence[Any]] = None,
-) -> pd.DataFrame:
-    """Compute shortlist ssGSEA scores for the selected samples."""
-    shortlist_sets = load_shortlist_sets()
-    if not shortlist_sets:
-        return pd.DataFrame()
-
-    selected_samples = list(expr_wide.columns) if sample_names is None else [
-        sample_name for sample_name in sample_names if sample_name in expr_wide.columns
-    ]
-    if not selected_samples:
-        return pd.DataFrame()
-    return _compute_ssgsea_score_matrix(expr_wide[selected_samples], shortlist_sets, min_size=3)
+def _available_samples(expr_wide: pd.DataFrame, sample_names: Sequence[Any]) -> List[str]:
+    return [str(sample_name) for sample_name in sample_names if str(sample_name) in expr_wide.columns]
 
 
-def build_mc_draws_from_mdn_tables(
-    mdn_tables: Dict[str, Any],
-    sample_columns: Sequence[Any],
-    *,
-    n_draws: int,
-    seed: int = MDN_DRAW_SEED,
-) -> Optional[List[pd.DataFrame]]:
-    """Draw Monte Carlo expression matrices for the given samples from stored MDN params."""
-    if not all(mdn_tables.get(key) is not None for key in MDN_PARAM_KEYS):
-        return None
-    cols = [col for col in sample_columns if col in mdn_tables["p0_wide"].columns]
-    if not cols:
-        return None
-    return mdn_monte_carlo_sample(
-        mdn_tables["p0_wide"][cols],
-        mdn_tables["pi_gamma_wide"][cols],
-        mdn_tables["pi_normal_wide"][cols],
-        mdn_tables["gamma_beta_wide"][cols],
-        mdn_tables["normal_mean_wide"][cols],
-        mdn_tables["normal_stdev_wide"][cols],
-        M=n_draws,
-        seed=seed,
-    )
+def _shortlist_enrichment(expr_wide: pd.DataFrame, sample_names: Sequence[Any], universe: pd.Index) -> pd.DataFrame:
+    """Shortlist ssGSEA enrichment scores of the selected samples, ranked over ``universe``.
 
-
-def median_shortlist_scores_from_draws(
-    draws: Optional[List[pd.DataFrame]],
-    sample_names: Sequence[Any],
-    *,
-    genes: Optional[Sequence[Any]] = None,
-) -> pd.DataFrame:
-    """Median-of-draws shortlist ssGSEA score matrix (sets x samples).
-
-    The median (q50) across draws is the quantile-consistent
-    full-distribution-aware companion to the raw prediction-mean scores. When
-    ``genes`` is supplied the draws are restricted to that gene universe so the
-    ssGSEA ranking matches a gene-restricted raw computation.
+    The feature analyses (paired visits, treated against untreated) follow
+    this one score per program; it depends on a sample alone, so scores of
+    different matrices on one universe are comparable.
     """
-    if not draws:
+    selected = _available_samples(expr_wide, sample_names)
+    if not selected:
         return pd.DataFrame()
-    shortlist_sets = load_shortlist_sets()
-    if not shortlist_sets:
-        return pd.DataFrame()
-    wanted = {str(sample_name) for sample_name in sample_names}
-    gene_index = pd.Index(genes) if genes is not None else None
-    sub_draws: List[pd.DataFrame] = []
-    for draw in draws:
-        restricted = draw if gene_index is None else draw.loc[draw.index.intersection(gene_index)]
-        restricted = restricted[[col for col in restricted.columns if str(col) in wanted]]
-        if not restricted.empty:
-            sub_draws.append(restricted)
-    if not sub_draws:
-        return pd.DataFrame()
-    _, median_scores, _, _ = _aggregate_ssgsea_score_matrices(sub_draws, shortlist_sets, min_size=3)
-    return median_scores if median_scores is not None else pd.DataFrame()
+    return score_expression(expr_wide[selected], load_shortlist_sets(), universe, SHORTLIST_MIN_SIZE).ssgsea
 
 
 def compute_crpc_ra_shortlist_score_bundle(
     truth_wide: pd.DataFrame,
     pred_wide: pd.DataFrame,
     *,
-    pred_draws: Optional[List[pd.DataFrame]] = None,
+    mdn_tables: Optional[Dict[str, Any]],
+    n_draws: int,
 ) -> Dict[str, Any]:
-    """Compute the aligned CRPC-RA truth/pred shortlist score matrices once."""
+    """Score the CRPC-RA measured and predicted shortlist programs once, on one ranking universe."""
     common_samples = truth_wide.columns.intersection(pred_wide.columns)
+    shortlist_sets = load_shortlist_sets()
+    universe = ranking_universe(truth_wide[common_samples], pred_wide[common_samples])
+    print(f"    Shortlist scores: CRPC-RA ({len(common_samples)} samples, {len(universe):,} genes, {n_draws:,} draws)")
     return {
         "common_samples": common_samples,
-        "truth_scores": _compute_shortlist_scores_for_matrix(truth_wide, common_samples),
-        "pred_scores": _compute_shortlist_scores_for_matrix(pred_wide, common_samples),
-        "pred_scores_median": median_shortlist_scores_from_draws(pred_draws, common_samples),
+        "truth": score_expression(truth_wide[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE),
+        "predicted": score_predictions(
+            pred_wide[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE,
+            mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED,
+        ),
+        "floor_sensitivity": floor_sensitivity(pred_wide[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE, truth_wide[common_samples]),
+        "n_draws": n_draws,
     }
 
 
@@ -1480,17 +1470,12 @@ def _load_crpc_ra_pluvicto_overlap_bundle(
 
 
 def run_crpc_ra_shortlist_score_scatters(
-    truth_wide: pd.DataFrame,
-    pred_wide: pd.DataFrame,
     cohort_out: str,
     *,
     subtypes_df: Optional[pd.DataFrame],
-    score_bundle: Optional[Dict[str, Any]] = None,
+    score_bundle: Dict[str, Any],
     overwrite: bool,
 ) -> None:
-    if score_bundle is None:
-        score_bundle = compute_crpc_ra_shortlist_score_bundle(truth_wide, pred_wide)
-
     common_samples = pd.Index(score_bundle["common_samples"])
     if len(common_samples) < MIN_CORRELATION_N:
         return
@@ -1500,73 +1485,13 @@ def run_crpc_ra_shortlist_score_scatters(
     if display_subtypes_df is not None:
         score_meta = display_subtypes_df.reindex(common_samples).copy()
 
-    truth_scores = score_bundle["truth_scores"]
-    raw_scores = score_bundle["pred_scores"]
-    median_scores = score_bundle.get("pred_scores_median")
-    if truth_scores.empty or raw_scores.empty:
-        return
-
-    scatter_out = ensure_dir(os.path.join(cohort_out, "ShortlistScores", "scatter_plots"))
-    score_names = ("ARG.10", "NE.10", "CCP.31")
-    for score_name in score_names:
-        if score_name not in truth_scores.index or score_name not in raw_scores.index:
-            continue
-        display_name = CRPC_RA_SHORTLIST_DISPLAY.get(score_name, score_name)
-        maybe(
-            crosscohort_score_scatter,
-            overwrite,
-            truth_scores.loc[score_name],
-            raw_scores.loc[score_name],
-            score_meta,
-            os.path.join(scatter_out, f"{score_name}_raw"),
-            title=f"CRPC-RA — {display_name} ssGSEA (Truth vs Predicted Raw)",
-            x_label=f"RNA-Seq {display_name} ssGSEA Score",
-            y_label=f"Predicted {display_name} ssGSEA Score",
-            color_column="subtype",
-            legend_title="Subtype",
-            show_identity_line=False,
-            fit_line_color="#7A7A7A",
-        )
-
-        if (
-            median_scores is not None
-            and not median_scores.empty
-            and score_name in median_scores.index
-        ):
-            maybe(
-                crosscohort_score_scatter,
-                overwrite,
-                truth_scores.loc[score_name],
-                median_scores.loc[score_name],
-                score_meta,
-                os.path.join(scatter_out, f"{score_name}_mcmedian"),
-                title=f"CRPC-RA — {display_name} ssGSEA (Truth vs Predicted MC Median)",
-                x_label=f"RNA-Seq {display_name} ssGSEA Score",
-                y_label=f"Predicted {display_name} ssGSEA Score (MC median)",
-                color_column="subtype",
-                legend_title="Subtype",
-                show_identity_line=False,
-                fit_line_color="#7A7A7A",
-            )
-
-        truth_z = zscore_series(truth_scores.loc[score_name])
-        pred_z = zscore_series(raw_scores.loc[score_name])
-        maybe(
-            crosscohort_score_scatter,
-            overwrite,
-            truth_z,
-            pred_z,
-            score_meta,
-            os.path.join(scatter_out, f"{score_name}_zscore"),
-            title=f"CRPC-RA — {display_name} ssGSEA (Truth vs Predicted Z-score)",
-            x_label=f"RNA-Seq {display_name} ssGSEA Z-score",
-            y_label=f"Predicted {display_name} ssGSEA Z-score",
-            color_column="subtype",
-            legend_title="Subtype",
-            show_identity_line=False,
-            fit_line_color="#7A7A7A",
-            fixed_square_limit=3.0,
-        )
+    score_out = os.path.join(cohort_out, "ShortlistScores")
+    write_score_tables(Path(score_out), score_bundle["predicted"], score_bundle["truth"], score_bundle["floor_sensitivity"])
+    program_score_scatters(
+        score_bundle["truth"], score_bundle["predicted"], score_meta, os.path.join(score_out, "scatter_plots"),
+        label="CRPC-RA", n_draws=score_bundle["n_draws"], overwrite=overwrite,
+        color_column="subtype", legend_title="Subtype", fit_line_color="#7A7A7A",
+    )
 
 
 def _crpc_ra_pure_phenotype_samples(
@@ -1941,9 +1866,9 @@ def run_crpc_ra_pluvicto_vs_untreated_analysis(
     if not stats_df.empty:
         stats_df.to_csv(os.path.join(true_pred_out, "gene_boxplot_stats.tsv"), sep="\t", index=False)
 
-    truth_scores = _compute_shortlist_scores_for_matrix(
-        full_truth_wide,
-        untreated_truth_samples + treated_truth_samples,
+    rna_samples = untreated_truth_samples + treated_truth_samples
+    truth_scores = _shortlist_enrichment(
+        full_truth_wide, rna_samples, ranking_universe(full_truth_wide[_available_samples(full_truth_wide, rna_samples)]),
     )
     truth_only_out = ensure_dir(os.path.join(analysis_out, "treated-vs-untreated_rna-seq"))
     truth_feature_rows: List[Dict[str, Any]] = []
@@ -2092,9 +2017,16 @@ def run_crpc_ra_pluvicto_vs_untreated_analysis(
 
     paired_out = ensure_dir(os.path.join(analysis_out, "paired_c1-death"))
     paired_truth_out = ensure_dir(os.path.join(analysis_out, "paired_c1-death-rna"))
-    c1_scores = _compute_shortlist_scores_for_matrix(c1_pred, pair_df["c1_sample"].tolist())
-    death_scores = _compute_shortlist_scores_for_matrix(death_pred_wide, pair_df["death_sample"].tolist())
-    death_truth_scores = _compute_shortlist_scores_for_matrix(full_truth_wide, pair_df["death_sample"].tolist())
+    c1_samples, death_samples = pair_df["c1_sample"].tolist(), pair_df["death_sample"].tolist()
+    # Both visits, the end-stage RNA and the phenotype references are ranked over the same genes.
+    scored_tables = [
+        (c1_pred, c1_samples), (death_pred_wide, death_samples), (full_truth_wide, death_samples),
+        (reference_pred_wide, list(reference_pred_wide.columns)),
+    ]
+    paired_universe = ranking_universe(*[table[_available_samples(table, names)] for table, names in scored_tables if _available_samples(table, names)])
+    c1_scores = _shortlist_enrichment(c1_pred, c1_samples, paired_universe)
+    death_scores = _shortlist_enrichment(death_pred_wide, death_samples, paired_universe)
+    death_truth_scores = _shortlist_enrichment(full_truth_wide, death_samples, paired_universe)
     pure_nepc_samples: List[str] = []
     pure_arpc_samples: List[str] = []
     if reference_subtype_table is not None and "subtype" in reference_subtype_table.columns:
@@ -2110,8 +2042,8 @@ def run_crpc_ra_pluvicto_vs_untreated_analysis(
             if str(sample_name) in reference_pred_wide.columns
             and str(reference_subtype_table.loc[sample_name, "subtype"]).strip().upper() == "ARPC"
         ]
-    nepc_scores = _compute_shortlist_scores_for_matrix(reference_pred_wide, pure_nepc_samples) if pure_nepc_samples else pd.DataFrame()
-    arpc_scores = _compute_shortlist_scores_for_matrix(reference_pred_wide, pure_arpc_samples) if pure_arpc_samples else pd.DataFrame()
+    nepc_scores = _shortlist_enrichment(reference_pred_wide, pure_nepc_samples, paired_universe)
+    arpc_scores = _shortlist_enrichment(reference_pred_wide, pure_arpc_samples, paired_universe)
     paired_value_rows: List[Dict[str, Any]] = []
     paired_summary_rows: List[Dict[str, Any]] = []
     paired_truth_value_rows: List[Dict[str, Any]] = []

@@ -1,10 +1,11 @@
-"""Examples, Calibration, Validation_PDX and Validation_Patient groups."""
+"""Examples, Uncertainty, Validation_PDX and Validation_Patient groups."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -23,7 +24,6 @@ from analysis.analysis_utils import (
     load_truth,
     mdn_activity_odds_ratio_wide,
     MDN_DRAW_SEED,
-    mdn_monte_carlo_sample,
     mdn_on_probability_wide,
     print_summary_table,
     PROJECT_ROOT,
@@ -32,11 +32,8 @@ from analysis.analysis_utils import (
     variance_group_metrics,
 )
 from analysis.cup_analysis import input_paths as cup_input_paths, run_cup_analysis
-from analysis.estimands import aor_bound
-from analysis.enrichment_utils import (
-    aggregate_ssgsea_score_matrices as _aggregate_ssgsea_score_matrices,
-    compute_retained_ssgsea_score_matrix,
-    compute_ssgsea_score_matrix as _compute_ssgsea_score_matrix,
+from analysis.program_scores import (
+    SHORTLIST_MIN_SIZE, ProgramScores, concat_scores, floor_sensitivity, ranking_universe, score_expression, score_predictions, write_score_tables,
 )
 from analysis.examples import run_examples as run_examples_workflow
 from analysis.pipeline_config import (
@@ -93,13 +90,11 @@ from analysis.common import (
     VALIDATION_GOI_CRPC,
     VALIDATION_GOI_SCLC,
     write_run_manifest,
-    zscore_series,
     warn_missing_input,
 )
 from analysis.crpc_ra import (
-    build_mc_draws_from_mdn_tables,
     compute_crpc_ra_shortlist_score_bundle,
-    crosscohort_score_scatter,
+    program_score_scatters,
     run_crpc_ra_pluvicto_vs_untreated_analysis,
     run_crpc_ra_pure_phenotype_heatmap,
     run_crpc_ra_shortlist_score_scatters,
@@ -114,7 +109,7 @@ from analysis.metastasis_composition import run_crpc_ra_metastasis_composition_a
 from analysis.oof_diagnostics import write_oof_validation_diagnostics
 from analysis.pam50 import run_pam50_analysis
 
-__all__ = ['run_calibration', 'run_examples', 'run_validation_patient', 'run_validation_pdx']
+__all__ = ['run_uncertainty', 'run_examples', 'run_validation_patient', 'run_validation_pdx']
 
 
 def run_examples(args: argparse.Namespace) -> None:
@@ -908,15 +903,10 @@ def _run_patient_validation_cv_cohort(
         all_crpc_ra_pred_wide = pred_all_c
         all_crpc_ra_subtypes_df = cohort_subtypes_df
 
-        crpc_ra_pred_draws = build_mc_draws_from_mdn_tables(
-            mdn_tables, pred_c.columns, n_draws=args.montecarlo_draws,
-        )
         crpc_ra_score_bundle = compute_crpc_ra_shortlist_score_bundle(
-            truth_c, pred_c, pred_draws=crpc_ra_pred_draws,
+            truth_c, pred_c, mdn_tables=mdn_tables, n_draws=args.montecarlo_draws,
         )
         run_crpc_ra_shortlist_score_scatters(
-            truth_c,
-            pred_c,
             cohort_out,
             subtypes_df=subtypes_df,
             score_bundle=crpc_ra_score_bundle,
@@ -946,7 +936,8 @@ def _run_patient_validation_cv_cohort(
             pred_c,
             cohort_out,
             subtypes_df=subtypes_df,
-            pred_draws=crpc_ra_pred_draws,
+            mdn_tables=mdn_tables,
+            n_draws=args.montecarlo_draws,
             overwrite=args.overwrite,
         )
 
@@ -1002,32 +993,6 @@ def _is_ne_like_subtype(cohort: str, subtype: Any) -> bool:
     if cohort == "BLCA-RA":
         return subtype_str == "NE"
     return False
-
-
-def _concat_score_matrices(score_parts: List[pd.DataFrame]) -> Optional[pd.DataFrame]:
-    """Concatenate score matrices after intersecting to a common set index."""
-    non_empty = [part for part in score_parts if part is not None and not part.empty]
-    if not non_empty:
-        return None
-
-    common_index = non_empty[0].index
-    for part in non_empty[1:]:
-        common_index = common_index.intersection(part.index)
-    if len(common_index) == 0:
-        return None
-
-    combined = pd.concat([part.loc[common_index] for part in non_empty], axis=1)
-    ordered_index = [name for name in ("ARG.10", "NE.10", "CCP.31") if name in combined.index]
-    return combined.loc[ordered_index] if ordered_index else combined
-
-
-def _zscore_score_matrix(
-    score_matrix: Optional[pd.DataFrame],
-) -> Optional[pd.DataFrame]:
-    """Column-wise z-score transform for a score matrix."""
-    if score_matrix is None or score_matrix.empty:
-        return None
-    return score_matrix.apply(zscore_series, axis=1)
 
 
 def _run_collected_validation(
@@ -1289,178 +1254,35 @@ def _run_collected_validation(
         )
 
     shortlist_sets = load_shortlist_sets()
+    predicted_scores: Optional[ProgramScores] = None
     if shortlist_sets:
         shortlist_out = ensure_dir(os.path.join(collected_out, "ShortlistScores"))
-        truth_score_parts: List[pd.DataFrame] = []
-        raw_score_parts: List[pd.DataFrame] = []
-        score_ci_lo_parts: List[pd.DataFrame] = []
-        score_ci_hi_parts: List[pd.DataFrame] = []
-        # Two ways of carrying the predictive uncertainty into a score, beside the score of the point predictions:
-        # scoring only the measurements with a confident activity call, and the median score over draws from the
-        # predictive distributions with its 90% interval.
-        confident_score_parts: List[pd.DataFrame] = []
-        confident_count_parts: List[pd.DataFrame] = []
-        median_score_parts: List[pd.DataFrame] = []
-
-        for cd in cohort_data:
-            common_samples = cd["truth_wide"].columns.intersection(cd["pred_wide"].columns)
-            if len(common_samples) == 0:
-                continue
-
-            truth_scores = _compute_ssgsea_score_matrix(
-                cd["truth_wide"][common_samples], shortlist_sets, min_size=3)
-            raw_scores = _compute_ssgsea_score_matrix(
-                cd["pred_wide"][common_samples], shortlist_sets, min_size=3)
-            if not truth_scores.empty:
-                truth_score_parts.append(truth_scores)
-            if not raw_scores.empty:
-                raw_score_parts.append(raw_scores)
-
-            has_mdn = all(cd.get(key) is not None for key in MDN_PARAM_KEYS)
-            if not has_mdn:
-                print(f"    [warn] Shortlist ssGSEA uncertainty variants unavailable for {cd['cohort']}")
-                continue
-
-            activity_odds = mdn_activity_odds_ratio_wide(cd["p0_wide"], cd["pi_gamma_wide"], cd["pi_normal_wide"])
-            confident_scores, confident_counts = compute_retained_ssgsea_score_matrix(
-                cd["pred_wide"][common_samples], activity_odds.abs() > aor_bound(), shortlist_sets, min_size=3)
-            if not confident_scores.empty:
-                confident_score_parts.append(confident_scores)
-            confident_count_parts.append(confident_counts)
-
-            print(f"    Shortlist ssGSEA MC: {cd['cohort']} ({len(common_samples)} samples)")
-            mc_draws = mdn_monte_carlo_sample(
-                cd["p0_wide"][common_samples],
-                cd["pi_gamma_wide"][common_samples],
-                cd["pi_normal_wide"][common_samples],
-                cd["gamma_beta_wide"][common_samples],
-                cd["normal_mean_wide"][common_samples],
-                cd["normal_stdev_wide"][common_samples],
-                M=args.montecarlo_draws,
-                seed=MDN_DRAW_SEED,
-            )
-            _, median_scores, ci_lo_scores, ci_hi_scores = _aggregate_ssgsea_score_matrices(
-                mc_draws, shortlist_sets, min_size=3)
-            if median_scores is not None and not median_scores.empty:
-                median_score_parts.append(median_scores)
-            if ci_lo_scores is not None and not ci_lo_scores.empty:
-                score_ci_lo_parts.append(ci_lo_scores)
-            if ci_hi_scores is not None and not ci_hi_scores.empty:
-                score_ci_hi_parts.append(ci_hi_scores)
-
-        truth_scores_all = _concat_score_matrices(truth_score_parts)
-        raw_scores_all = _concat_score_matrices(raw_score_parts)
-        score_ci_lo_all = _concat_score_matrices(score_ci_lo_parts)
-        score_ci_hi_all = _concat_score_matrices(score_ci_hi_parts)
-        confident_scores_all = _concat_score_matrices(confident_score_parts)
-        median_scores_all = _concat_score_matrices(median_score_parts)
-        truth_scores_all_z = _zscore_score_matrix(truth_scores_all)
-        raw_scores_all_z = _zscore_score_matrix(raw_scores_all)
-
-        if truth_scores_all is not None:
-            truth_scores_all.to_csv(
-                os.path.join(shortlist_out, "shortlist_scores_truth.tsv"), sep="\t")
-        if raw_scores_all is not None:
-            raw_scores_all.to_csv(
-                os.path.join(shortlist_out, "shortlist_scores_raw.tsv"), sep="\t")
-        if truth_scores_all_z is not None:
-            truth_scores_all_z.to_csv(
-                os.path.join(shortlist_out, "shortlist_scores_truth_zscore.tsv"), sep="\t")
-        if raw_scores_all_z is not None:
-            raw_scores_all_z.to_csv(
-                os.path.join(shortlist_out, "shortlist_scores_raw_zscore.tsv"), sep="\t")
-        if score_ci_lo_all is not None:
-            score_ci_lo_all.to_csv(
-                os.path.join(shortlist_out, "shortlist_score_ci_q5.tsv"), sep="\t")
-        if score_ci_hi_all is not None:
-            score_ci_hi_all.to_csv(
-                os.path.join(shortlist_out, "shortlist_score_ci_q95.tsv"), sep="\t")
-        if confident_scores_all is not None:
-            confident_scores_all.to_csv(
-                os.path.join(shortlist_out, "shortlist_scores_confident.tsv"), sep="\t")
-            pd.concat(confident_count_parts, axis=1).rename_axis(index="Term").to_csv(
-                os.path.join(shortlist_out, "shortlist_confident_gene_counts.tsv"), sep="\t")
-        if median_scores_all is not None:
-            median_scores_all.to_csv(
-                os.path.join(shortlist_out, "shortlist_scores_mcmedian.tsv"), sep="\t")
-
-        if truth_scores_all is not None and raw_scores_all is not None:
-            scatter_out = ensure_dir(os.path.join(shortlist_out, "scatter_plots"))
-            for set_name in truth_scores_all.index.intersection(raw_scores_all.index):
-                maybe(
-                    crosscohort_score_scatter,
-                    args.overwrite,
-                    truth_scores_all.loc[set_name],
-                    raw_scores_all.loc[set_name],
-                    collected_subtypes,
-                    os.path.join(scatter_out, f"{set_name}_raw"),
-                    title=f"{label} — {set_name} ssGSEA (Truth vs Predicted Raw)",
-                    show_identity_line=False,
-                    fit_line_color="#000000",
-                    pred_ci_lo=(
-                        score_ci_lo_all.loc[set_name]
-                        if args.scatter_ci and score_ci_lo_all is not None and set_name in score_ci_lo_all.index
-                        else None
-                    ),
-                    pred_ci_hi=(
-                        score_ci_hi_all.loc[set_name]
-                        if args.scatter_ci and score_ci_hi_all is not None and set_name in score_ci_hi_all.index
-                        else None
-                    ),
-                )
-                if confident_scores_all is not None and set_name in confident_scores_all.index:
-                    maybe(
-                        crosscohort_score_scatter,
-                        args.overwrite,
-                        truth_scores_all.loc[set_name],
-                        confident_scores_all.loc[set_name].dropna(),
-                        collected_subtypes,
-                        os.path.join(scatter_out, f"{set_name}_confident"),
-                        title=f"{label} — {set_name} ssGSEA (Truth vs Predicted, |AOR| > {aor_bound():g} measurements only)",
-                        y_label=f"Predicted ssGSEA Score (|AOR| > {aor_bound():g})",
-                        show_identity_line=False,
-                        fit_line_color="#000000",
-                    )
-                if (
-                    median_scores_all is not None
-                    and score_ci_lo_all is not None
-                    and score_ci_hi_all is not None
-                    and all(set_name in table.index for table in (median_scores_all, score_ci_lo_all, score_ci_hi_all))
-                ):
-                    maybe(
-                        crosscohort_score_scatter,
-                        args.overwrite,
-                        truth_scores_all.loc[set_name],
-                        median_scores_all.loc[set_name],
-                        collected_subtypes,
-                        os.path.join(scatter_out, f"{set_name}_mcmedian"),
-                        title=f"{label} — {set_name} ssGSEA (Truth vs Predicted, median of {args.montecarlo_draws} draws, 90% interval)",
-                        y_label="Predicted ssGSEA Score (MC median)",
-                        show_identity_line=False,
-                        fit_line_color="#000000",
-                        pred_ci_lo=score_ci_lo_all.loc[set_name],
-                        pred_ci_hi=score_ci_hi_all.loc[set_name],
-                    )
-                if (
-                    truth_scores_all_z is not None
-                    and raw_scores_all_z is not None
-                    and set_name in truth_scores_all_z.index
-                    and set_name in raw_scores_all_z.index
-                ):
-                    maybe(
-                        crosscohort_score_scatter,
-                        args.overwrite,
-                        truth_scores_all_z.loc[set_name],
-                        raw_scores_all_z.loc[set_name],
-                        collected_subtypes,
-                        os.path.join(scatter_out, f"{set_name}_zscore"),
-                        title=f"{label} — {set_name} ssGSEA (Truth vs Predicted Z-score)",
-                        x_label=f"RNA-Seq {set_name} ssGSEA Z-score",
-                        y_label=f"Predicted {set_name} ssGSEA Z-score",
-                        show_identity_line=False,
-                        fit_line_color="#000000",
-                        fixed_square_limit=3.0,
-                    )
+        scored = [
+            (cd, cd["truth_wide"].columns.intersection(cd["pred_wide"].columns)) for cd in cohort_data
+        ]
+        scored = [(cd, samples) for cd, samples in scored if len(samples) > 0]
+        # One ranking universe for the RNA, the predicted means and the draws of every cohort, so that a
+        # sample's score does not depend on its cohort's gene coverage (CUP lacks about 700 genes).
+        universe = ranking_universe(*[table[samples] for cd, samples in scored for table in (cd["truth_wide"], cd["pred_wide"])])
+        print(f"    Shortlist scores: {len(universe):,} genes ranked in every cohort")
+        truth_parts, predicted_parts = [], []
+        for cd, samples in scored:
+            truth_parts.append(score_expression(cd["truth_wide"][samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE))
+            print(f"    Shortlist scores: {cd['cohort']} ({len(samples)} samples, {args.montecarlo_draws:,} draws)")
+            predicted_parts.append(score_predictions(
+                cd["pred_wide"][samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE,
+                mdn_tables={key: cd.get(key) for key in MDN_PARAM_KEYS}, n_draws=args.montecarlo_draws, seed=MDN_DRAW_SEED,
+            ))
+        truth_scores = concat_scores(truth_parts)
+        predicted_scores = concat_scores(predicted_parts)
+        write_score_tables(
+            Path(shortlist_out), predicted_scores, truth_scores,
+            floor_sensitivity(combined_pred[truth_scores.ssgsea.columns], shortlist_sets, universe, SHORTLIST_MIN_SIZE, combined_truth[truth_scores.ssgsea.columns]),
+        )
+        program_score_scatters(
+            truth_scores, predicted_scores, collected_subtypes, os.path.join(shortlist_out, "scatter_plots"),
+            label=label, n_draws=args.montecarlo_draws, overwrite=args.overwrite,
+        )
 
         if include_ne10_roc:
             ne10_out = ensure_dir(os.path.join(shortlist_out, "NE10_ROC"))
@@ -1511,16 +1333,16 @@ def _run_collected_validation(
 
                 return curves, pd.DataFrame(rows)
 
-            raw_curves, raw_roc_df = _build_ne10_curves(raw_scores_all)
+            raw_curves, raw_roc_df = _build_ne10_curves(predicted_scores.ssgsea if predicted_scores is not None else None)
             if not raw_roc_df.empty:
-                raw_roc_df.to_csv(os.path.join(ne10_out, "ne10_roc_inputs_raw.tsv"), sep="\t", index=False)
+                raw_roc_df.to_csv(os.path.join(ne10_out, "ne10_roc_inputs_ssgsea.tsv"), sep="\t", index=False)
             if raw_curves:
                 maybe(
                     roc_gene_calling,
                     args.overwrite,
                     raw_curves,
-                    os.path.join(ne10_out, "ne10_roc_raw"),
-                    title="NE.10 ROC — NE-like detection (Raw)",
+                    os.path.join(ne10_out, "ne10_roc_ssgsea"),
+                    title="NE.10 ROC — NE-like detection (ssGSEA enrichment score of predicted means)",
                     model_order=roc_cohort_order,
                 )
 
@@ -1541,21 +1363,21 @@ def _run_collected_validation(
     save_summary_tsv([summary], os.path.join(collected_out, "summary_metrics.tsv"))
 
 
-def run_calibration(args: argparse.Namespace) -> None:
-    """Calibration: held-out-fold diagnostics of the model outputs and empirical coverage of its PI90; nothing is recalibrated."""
+def run_uncertainty(args: argparse.Namespace) -> None:
+    """Uncertainty: held-out-fold diagnostics of the model outputs and empirical coverage of its PI90, as trained."""
     print("\n" + "=" * 70)
-    print("  ANALYSIS GROUP: Calibration")
+    print("  ANALYSIS GROUP: Uncertainty")
     print("=" * 70)
 
-    if not should_skip_section("Calibration", args):
-        _run_oof_calibration_diagnostics(args)
-    run_section("Calibration/PI90Coverage", run_interval_coverage, interval_coverage_inputs, run_settings(args))
+    if not should_skip_section("Uncertainty", args):
+        _run_oof_diagnostics(args)
+    run_section("Uncertainty/PI90Coverage", run_interval_coverage, interval_coverage_inputs, run_settings(args))
 
 
-def _run_oof_calibration_diagnostics(args: argparse.Namespace) -> None:
+def _run_oof_diagnostics(args: argparse.Namespace) -> None:
     """OOF diagnostics for prediction, interval, and AOR surfaces."""
-    out_dir = section_results_dir("Calibration")
-    write_run_manifest("Calibration", out_dir, args)
+    out_dir = section_results_dir("Uncertainty")
+    write_run_manifest("Uncertainty", out_dir, args)
     cv_bundle = load_main_tds_cv_full(args.minimum_tfx)
     if cv_bundle is None:
         return
@@ -1877,72 +1699,23 @@ def run_validation_pdx(args: argparse.Namespace) -> None:
                 if "status" not in score_meta.columns:
                     score_meta["status"] = pd.Series(sample_status).reindex(common_samples)
 
-                truth_scores = _compute_ssgsea_score_matrix(
-                    combined_truth[common_samples], shortlist_sets, min_size=3,
+                universe = ranking_universe(combined_truth[common_samples], combined_pred[common_samples])
+                print(f"    Shortlist scores: {cohort_name} ({len(common_samples)} samples, {len(universe):,} genes, {args.montecarlo_draws:,} draws)")
+                truth_scores = score_expression(combined_truth[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE)
+                predicted_scores = score_predictions(
+                    combined_pred[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE,
+                    mdn_tables=combined_mdn_tables, n_draws=args.montecarlo_draws, seed=MDN_DRAW_SEED,
                 )
-                raw_scores = _compute_ssgsea_score_matrix(
-                    combined_pred[common_samples], shortlist_sets, min_size=3,
+                score_out = os.path.join(cohort_out, "ShortlistScores")
+                write_score_tables(
+                    Path(score_out), predicted_scores, truth_scores,
+                    floor_sensitivity(combined_pred[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE, combined_truth[common_samples]),
                 )
-                scatter_out = ensure_dir(os.path.join(cohort_out, "ShortlistScores", "scatter_plots"))
-
-                if "CCP.31" in truth_scores.index and "CCP.31" in raw_scores.index:
-                    maybe(
-                        crosscohort_score_scatter,
-                        args.overwrite,
-                        truth_scores.loc["CCP.31"],
-                        raw_scores.loc["CCP.31"],
-                        score_meta,
-                        os.path.join(scatter_out, "CCP.31_raw"),
-                        title="PC-PDX — CCP.31 ssGSEA (Truth vs Predicted Raw)",
-                        x_label="RNA-Seq CCP.31 ssGSEA Score",
-                        y_label="Predicted CCP.31 ssGSEA Score",
-                        color_column="subtype",
-                        legend_title="Subtype",
-                    )
-
-                has_combined_mdn = all(combined_mdn_tables.get(key) is not None for key in MDN_PARAM_KEYS)
-                if has_combined_mdn and "CCP.31" in truth_scores.index:
-                    print(f"    Shortlist ssGSEA MC: {cohort_name} ({len(common_samples)} samples)")
-                    mc_draws = mdn_monte_carlo_sample(
-                        combined_mdn_tables["p0_wide"][common_samples],
-                        combined_mdn_tables["pi_gamma_wide"][common_samples],
-                        combined_mdn_tables["pi_normal_wide"][common_samples],
-                        combined_mdn_tables["gamma_beta_wide"][common_samples],
-                        combined_mdn_tables["normal_mean_wide"][common_samples],
-                        combined_mdn_tables["normal_stdev_wide"][common_samples],
-                        M=args.montecarlo_draws,
-                        seed=42,
-                    )
-                    _, _, score_ci_lo, score_ci_hi = _aggregate_ssgsea_score_matrices(
-                        mc_draws, shortlist_sets, min_size=3,
-                    )
-                    score_interval_out = ensure_dir(os.path.join(cohort_out, "ShortlistScores"))
-                    if score_ci_lo is not None:
-                        score_ci_lo.to_csv(os.path.join(score_interval_out, "shortlist_score_ci_q5.tsv"), sep="\t")
-                    if score_ci_hi is not None:
-                        score_ci_hi.to_csv(os.path.join(score_interval_out, "shortlist_score_ci_q95.tsv"), sep="\t")
-                    if (
-                        score_ci_lo is not None
-                        and score_ci_hi is not None
-                        and "CCP.31" in raw_scores.index
-                        and "CCP.31" in score_ci_lo.index
-                        and "CCP.31" in score_ci_hi.index
-                    ):
-                        maybe(
-                            crosscohort_score_scatter,
-                            args.overwrite,
-                            truth_scores.loc["CCP.31"],
-                            raw_scores.loc["CCP.31"],
-                            score_meta,
-                            os.path.join(scatter_out, "CCP.31_raw_score_ci"),
-                            title="PC-PDX — CCP.31 ssGSEA (Truth vs Predicted Raw, 90% Score CI)",
-                            x_label="RNA-Seq CCP.31 ssGSEA Score",
-                            y_label="Predicted CCP.31 ssGSEA Score",
-                            color_column="subtype",
-                            legend_title="Subtype",
-                            pred_ci_lo=score_ci_lo.loc["CCP.31"],
-                            pred_ci_hi=score_ci_hi.loc["CCP.31"],
-                        )
+                program_score_scatters(
+                    truth_scores, predicted_scores, score_meta, os.path.join(score_out, "scatter_plots"),
+                    label=cohort_name, n_draws=args.montecarlo_draws, overwrite=args.overwrite, programs=["CCP.31"],
+                    color_column="subtype", legend_title="Subtype",
+                )
 
         if raw_ho_data is not None and reliability_model is not None:
             _run_reliability_evaluation(

@@ -207,7 +207,7 @@ def interpretation_analysis(
         test_size: Genes for the attribution test set.
         kernel_viz: Whether to run kernel/motif visualisation.
         attribution: Whether to run attribution analysis.
-        method: ``'shap'``/``'deep_shap'``, ``'integrated_gradients'``, or
+        method: ``'shap'`` (expected-gradients SHAP), ``'integrated_gradients'``, or
             ``'gradient_shap'``.
         n_steps: Interpolation steps (IG), samples (SHAP expected gradients /
             GradientShap).
@@ -285,8 +285,8 @@ def main() -> None:
     )
     parser.add_argument(
         '--method', type=str, default='shap',
-        choices=['shap', 'deep_shap', 'integrated_gradients', 'gradient_shap'],
-        help='Attribution method (default: shap)',
+        choices=['shap', 'integrated_gradients', 'gradient_shap'],
+        help='Attribution method (default: shap, expected-gradients SHAP via shap.GradientExplainer)',
     )
     parser.add_argument(
         '--background_size', type=int, default=4_096,

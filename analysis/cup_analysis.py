@@ -30,11 +30,12 @@ from analysis.analysis_utils import (
     get_gene_list,
     load_holdout_predictions_proteus_full,
     load_truth,
+    MDN_DRAW_SEED,
     sample_level_metrics,
 )
-from analysis.enrichment_utils import (
-    compute_ssgsea_score_matrix,
-    prepare_expression_matrix_for_scores,
+from analysis.program_scores import (
+    MDN_TABLE_KEYS, PROGRAM_SCORE_LABELS, SHORTLIST_MIN_SIZE, floor_sensitivity, program_members, ranking_universe, score_expression,
+    score_predictions, write_score_tables,
 )
 from analysis import estimands as est
 from analysis.common import RunSettings
@@ -166,8 +167,8 @@ def _rna_column(row: pd.Series, sample_id: str, truth_columns: pd.Index) -> str 
     return found[0] if found else None
 
 
-def _load_inputs(out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Predictions, AOR, matched RNA truth, patient mapping and markers, joined on the keys actually present.
+def _load_inputs(out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Predictions, AOR, mixture parameters, matched RNA truth, patient mapping and markers, joined on the keys actually present.
 
     The populations are derived, never asserted: every identifier seen in the
     reference table, the predictions or the marker table is listed in
@@ -271,7 +272,7 @@ def _load_inputs(out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFram
     if single["gene_symbols"].isna().any() or single["gene_symbols"].str.contains(";").any():
         raise ValueError("CUP single_gene marker rows must map to exactly one named gene")
     _require_unique(single, ["cup_id", "gene_symbols"], "IHC patient-gene observations")
-    return prediction, aor, truth, patients, markers
+    return prediction, aor, {key: bundle[key] for key in MDN_TABLE_KEYS}, truth, patients, markers
 
 
 def _matched_expression(
@@ -546,7 +547,7 @@ def _program_heatmap(scores: pd.DataFrame, patients: pd.DataFrame, name: Path, t
     sns.heatmap(
         displayed, ax=ax, cmap="vlag", center=0, vmin=-3, vmax=3,
         xticklabels=True, yticklabels=True,
-        cbar_kws={"label": "Within-program z (predicted-cohort reference; colors saturate at +/-3)"},
+        cbar_kws={"label": "Standardized expression score (s.d. of the TDS patient reference; colors saturate at +/-3)"},
     )
     ax.set_title(title + "\nExploratory phenotype programs, not tissue probabilities")
     ax.set_ylabel("")
@@ -559,92 +560,61 @@ def _program_heatmap(scores: pd.DataFrame, patients: pd.DataFrame, name: Path, t
 
 
 def _program_analysis(
-    prediction: pd.DataFrame, truth: pd.DataFrame,
-    patients: pd.DataFrame, programs: dict[str, list[str]], out_dir: Path,
+    prediction: pd.DataFrame, mdn_tables: dict, truth: pd.DataFrame,
+    patients: pd.DataFrame, programs: dict[str, list[str]], out_dir: Path, n_draws: int,
 ) -> None:
-    predicted = prepare_expression_matrix_for_scores(
-        prediction.where(np.isfinite(prediction)), context="CUP predictions",
-    )
-    measured = prepare_expression_matrix_for_scores(
-        truth.where(np.isfinite(truth)), context="CUP measured RNA",
-    )
-    shared = predicted.index.intersection(measured.index)
-    universe = prediction.index.union(truth.index)
+    """Program scores of every predicted sample and of the matched RNA, on one gene universe.
+
+    The universe is every gene finite in all predicted samples and in the
+    RNA of all matched patients. Heat maps show the standardized expression
+    score, whose unit (s.d. of the TDS patient reference) is the same for
+    predictions and RNA; the ssGSEA scores are written beside it.
+    """
+    universe = ranking_universe(prediction, truth)
+    every_gene = prediction.index.union(truth.index)
     _write_table(pd.DataFrame({
-        "gene": universe, "in_predictions": universe.isin(prediction.index),
-        "in_RNA": universe.isin(truth.index), "eligible_for_joint_ssgsea": universe.isin(shared),
-        "n_finite_prediction_samples": np.isfinite(prediction).sum(axis=1).reindex(universe, fill_value=0).to_numpy(),
-        "n_finite_RNA_samples": np.isfinite(truth).sum(axis=1).reindex(universe, fill_value=0).to_numpy(),
+        "gene": every_gene, "in_predictions": every_gene.isin(prediction.index),
+        "in_RNA": every_gene.isin(truth.index), "in_ranking_universe": every_gene.isin(universe),
+        "n_finite_prediction_samples": np.isfinite(prediction).sum(axis=1).reindex(every_gene, fill_value=0).to_numpy(),
+        "n_finite_RNA_samples": np.isfinite(truth).sum(axis=1).reindex(every_gene, fill_value=0).to_numpy(),
     }), out_dir, "program_gene_universe")
-    print(
-        f"    CUP ssGSEA: {len(shared):,} common complete gene rows retained "
-        f"from {len(universe):,} genes using shared score preparation"
-    )
+    print(f"    CUP program scores: {len(universe):,} of {len(every_gene):,} genes ranked for predictions and RNA alike; {n_draws:,} draws")
+    members = program_members(programs, universe, SHORTLIST_MIN_SIZE)
     membership = []
-    scorable_programs = {}
     for program, genes in programs.items():
-        available = [gene for gene in genes if gene in shared]
+        available = [gene for gene in genes if gene in universe]
         for gene in genes:
             membership.append({
-                "program": program, "gene": gene, "present_in_joint_universe": gene in shared,
+                "program": program, "gene": gene, "in_ranking_universe": gene in universe,
                 "n_requested": len(genes), "n_available": len(available),
                 "coverage": len(available) / len(genes),
-                "score_status": "scorable" if len(available) >= 3 else "insufficient_gene_coverage",
+                "score_status": "scorable" if program in members else "insufficient_gene_coverage",
                 "definition": "existing_ARG_NE_shortlist_gene_symbols" if program in _REFERENCE_PROGRAMS else "fixed_exploratory",
             })
-        if len(available) < 3:
-            print(f"    CUP {program}: {len(available)}/3 required members; scores reported as NA")
-        else:
-            scorable_programs[program] = genes
-        if len(available) != len(genes):
+        if program not in members:
+            print(f"    CUP {program}: {len(available)}/{SHORTLIST_MIN_SIZE} required members; not scored")
+        elif len(available) != len(genes):
             print(f"    CUP signature coverage: {program}: {len(available)}/{len(genes)}; see audit")
     _write_table(pd.DataFrame(membership), out_dir, "program_signature_audit")
-    if not scorable_programs:
+    if not members:
         raise ValueError("CUP has no scorable fixed programs after shared gene filtering; see signature audit")
-    # A single run keeps GSEApy NES normalization identical for both modalities.
-    predicted_columns = {sample: f"prediction::{sample}" for sample in prediction.columns}
-    measured_columns = {sample: f"RNA::{sample}" for sample in truth.columns}
-    combined = pd.concat([
-        predicted.loc[shared].rename(columns=predicted_columns),
-        measured.loc[shared].rename(columns=measured_columns),
-    ], axis=1)
-    scores = compute_ssgsea_score_matrix(combined, scorable_programs, min_size=3)
-    scores = scores.reindex(index=list(scorable_programs), columns=combined.columns)
-    if not np.isfinite(scores.to_numpy(dtype=float)).all():
-        raise ValueError("CUP ssGSEA did not produce finite scores for the scorable programs")
-    scores = scores.reindex(index=list(programs))
-    predicted_scores = scores.loc[:, list(predicted_columns.values())].copy()
-    predicted_scores.columns = prediction.columns
-    measured_scores = scores.loc[:, list(measured_columns.values())].copy()
-    measured_scores.columns = truth.columns
-    center = predicted_scores.mean(axis=1)
-    scale = predicted_scores.std(axis=1, ddof=0)
-    scale = scale.where(scale > 0)
-    predicted_z = predicted_scores.sub(center, axis=0).div(scale, axis=0)
-    measured_z = measured_scores.sub(center, axis=0).div(scale, axis=0)
-    _write_table(pd.DataFrame({
-        "predicted_reference_mean": center, "predicted_reference_SD": scale,
-        "status": np.where(
-            ~scale.index.isin(scorable_programs), "insufficient_gene_coverage",
-            np.where(scale.notna(), "defined", "constant_program"),
-        ),
-    }), out_dir, "program_standardization", index=True)
-    constant = scale.isna() & scale.index.isin(scorable_programs)
-    if constant.any():
-        print(f"    CUP constant programs (z undefined): {scale.index[constant].tolist()}")
-    for name, table in (
-        ("program_predicted_NES", predicted_scores), ("program_measured_RNA_NES", measured_scores),
-        ("program_predicted_z", predicted_z), ("program_measured_RNA_z", measured_z),
-    ):
-        _write_table(table, out_dir, name, index=True)
-    _program_heatmap(predicted_z, patients, out_dir / "program_predicted_heatmap.pdf",
+    predicted = score_predictions(
+        prediction, programs, universe, SHORTLIST_MIN_SIZE, mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED,
+    )
+    measured = score_expression(truth, programs, universe, SHORTLIST_MIN_SIZE)
+    write_score_tables(out_dir / "ProgramScores", predicted, measured, floor_sensitivity(prediction[truth.columns], programs, universe, SHORTLIST_MIN_SIZE, truth))
+    _program_heatmap(predicted.standardized, patients, out_dir / "program_predicted_heatmap.pdf",
                      f"CUP predicted programs: all {prediction.shape[1]} predicted samples")
-    _program_heatmap(measured_z, patients, out_dir / "program_measured_RNA_heatmap.pdf",
+    _program_heatmap(measured.standardized, patients, out_dir / "program_measured_RNA_heatmap.pdf",
                      f"CUP measured RNA programs: {truth.shape[1]} RNA-matched patients")
-    agreement = gene_level_metrics(measured_z, predicted_z.loc[:, truth.columns])
-    agreement = agreement.rename(columns={"n": "n_patients", "rmse": "rmse_z", "mae": "mae_z"})
-    agreement["n_valid_pairs"] = (np.isfinite(measured_z) & np.isfinite(predicted_z[truth.columns])).sum(axis=1)
-    _write_table(agreement, out_dir, "program_across_patient_agreement", index=True)
+    agreement = []
+    for score_name, table in predicted.tables().items():
+        if score_name not in PROGRAM_SCORE_LABELS:
+            continue
+        reference = measured.ssgsea if score_name.startswith("ssgsea") else measured.standardized
+        rows = gene_level_metrics(reference, table.loc[:, truth.columns]).rename(columns={"n": "n_patients"})
+        agreement.append(rows.rename_axis(index="program").reset_index().assign(score=score_name))
+    _write_table(pd.concat(agreement, ignore_index=True), out_dir, "program_across_patient_agreement")
 
 
 def _exact_label_permutation(labels: np.ndarray, scores: np.ndarray) -> tuple[float, float]:
@@ -860,7 +830,7 @@ def run_cup_analysis(settings: RunSettings) -> None:
     print("\n  -- CUP: frozen TDS predictions; populations derived from the mapping keys --")
     print("    CUP ignores minimum-TFx and ambiguous-gene filtering")
     programs = {**_REFERENCE_PROGRAMS, **_EXPLORATORY_PROGRAMS}
-    prediction, aor, truth, patients, markers = _load_inputs(out_dir)
+    prediction, aor, mdn_tables, truth, patients, markers = _load_inputs(out_dir)
     _write_table(prediction, out_dir, "frozen_predicted_expression_all_predicted", index=True)
     _write_table(aor, out_dir, "frozen_AOR_all_predicted", index=True)
     expression_available = np.isfinite(prediction)
@@ -885,7 +855,7 @@ def run_cup_analysis(settings: RunSettings) -> None:
     _write_table(expression_summary, out_dir, "unannotated_expression_summary_all_predicted", index=True)
     _expression_analysis(prediction, truth, patients, out_dir)
     _activity_analysis(prediction, aor, truth, patients, out_dir)
-    _program_analysis(prediction, truth, patients, programs, out_dir)
+    _program_analysis(prediction, mdn_tables, truth, patients, programs, out_dir, settings.montecarlo_draws)
     _marker_analysis(prediction, aor, markers, patients, out_dir)
     _marker_correlations(prediction, truth, markers, out_dir)
     print(f"    CUP complete: {out_dir}")

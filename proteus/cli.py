@@ -57,6 +57,7 @@ def _build_parser() -> argparse.ArgumentParser:
     source.add_argument('--zarr', nargs='+', help='Predict these Zarr stores.')
     predict_parser.add_argument('--out', required=True, help='Output directory for predictions_{tumor,background}.tsv.')
     predict_parser.add_argument('--device', choices=('cpu', 'cuda'), help='Default: cuda when available, otherwise cpu.')
+    predict_parser.add_argument('--workers', type=int, help='Data-loader worker processes (default: available CPUs).')
     _add_zarr_dir(predict_parser)
 
     train_parser = commands.add_parser('train', help='Fixed-schedule cross-validation (one fold or all).')
@@ -169,9 +170,12 @@ def _predict(args: argparse.Namespace) -> None:
         zarr_paths = [Path(path).resolve() for path in args.zarr]
     device = torch.device(args.device) if args.device else default_device()
     weights = model_weights_path(args.model)
-    print(f'Predicting with {weights} on {device}')
+    workers = _cpus() if args.workers is None else args.workers
+    if workers < 0:
+        raise ValueError(f'--workers must be 0 or more, got {workers}.')
+    print(f'Predicting with {weights} on {device} using {workers} data-loader workers')
     model = load_model(weights, device)
-    predict(model, zarr_paths, Path(args.out).resolve(), device)
+    predict(model, zarr_paths, Path(args.out).resolve(), device, workers)
 
 
 def _train(args: argparse.Namespace) -> None:

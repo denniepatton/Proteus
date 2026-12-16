@@ -43,11 +43,11 @@ from analysis.plot_utils import (
     ci_width_vs_absolute_residual_scatter,
     roc_gene_calling,
 )
+from analysis.panel_size import run_panel_size
 from analysis.benchmark_estimates import (
     benchmark_inputs,
     run_ablations,
     run_depth_tfx,
-    run_panel_size,
     run_patient_estimates,
     run_synthetic_estimates,
 )

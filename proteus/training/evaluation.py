@@ -150,7 +150,7 @@ def crps_skill_summary(
 
     ratio_s = sum CRPS_model / sum CRPS_climatology over all (gene, sample)
     rows of source s, unweighted, so every row counts once: absolute level,
-    within-gene dynamics and calibration all enter, and genes with no
+    within-gene dynamics and the spread of the forecast all enter, and genes with no
     sample-specific signal cannot be improved on by memorising their mean.
     skill_s = 1 - ratio_s.
     """
@@ -608,7 +608,7 @@ def _prediction_row_crps(frame: pd.DataFrame) -> np.ndarray:
     return crps
 
 
-def _within_gene_calibration(group: pd.DataFrame) -> Tuple[float, float]:
+def _within_gene_deviation(group: pd.DataFrame) -> Tuple[float, float]:
     """Deviation R^2 and median SD ratio of within-gene (across-sample) variation.
 
     Deviation R^2 = 1 - sum (dp - dy)^2 / sum dy^2 over genes with at least two
@@ -669,7 +669,7 @@ def pooled_source_metrics(
         weights = group['gene'].map(variance).fillna(0.0).to_numpy(dtype=np.float64)
         crps = group['crps'].to_numpy(dtype=np.float64)
         weighted = np.isfinite(crps) & (weights > 0.0)
-        deviation_r2, sd_ratio = _within_gene_calibration(group)
+        deviation_r2, sd_ratio = _within_gene_deviation(group)
         median_gene_r, median_gene_rho = _median_gene_correlations(group)
         per_source[str(source)] = {
             **skill_by_source.get(str(source), {}),
@@ -1110,7 +1110,7 @@ def _generate_fold_plots(
         ('background', df_background, background_variance),
     ):
         _plot_true_vs_pred(plt, frame['truth'].values, frame['prediction_mean'].values, head, fold, plot_dir)
-        _plot_calibration(plt, frame, head, fold, plot_dir)
+        _plot_conditional_means(plt, frame, head, fold, plot_dir)
         _plot_gene_r_hist(plt, frame, variance_map, head, fold, plot_dir)
 
 
@@ -1124,10 +1124,10 @@ def _binned_means(x: np.ndarray, y: np.ndarray, edges: np.ndarray) -> Tuple[np.n
     return x_mean, y_mean, counts[keep]
 
 
-def _plot_calibration(plt: Any, frame: pd.DataFrame, head: str, fold: int, plot_dir: Path) -> None:
-    """Reliability of the predicted mean: E[truth | prediction] against the prediction.
+def _plot_conditional_means(plt: Any, frame: pd.DataFrame, head: str, fold: int, plot_dir: Path) -> None:
+    """Conditional means: E[truth | prediction] against the prediction.
 
-    A calibrated forecast lies on the diagonal in this view even though
+    A predicted mean that is unbiased at every level lies on the diagonal in this view even though
     E[prediction | truth] (also drawn, and the shape of a truth-vs-prediction
     scatter) is flattened by regression to the mean whenever the prediction
     explains less than all of the variance; compression is diagnosed here,
@@ -1142,7 +1142,7 @@ def _plot_calibration(plt: Any, frame: pd.DataFrame, head: str, fold: int, plot_
     edges = np.arange(0.0, Y_MAX + 0.5, 0.5)
     fig, axis = plt.subplots(figsize=(5.5, 5))
     pred_x, truth_y, counts = _binned_means(pred, truth, edges)
-    axis.plot(pred_x, truth_y, marker='o', markersize=3.5, color='tab:blue', label='E[truth | prediction] (calibration)')
+    axis.plot(pred_x, truth_y, marker='o', markersize=3.5, color='tab:blue', label='E[truth | prediction]')
     truth_x, pred_y, _ = _binned_means(truth, pred, edges)
     axis.plot(truth_x, pred_y, marker='s', markersize=3, color='tab:orange', alpha=0.8,
               label='E[prediction | truth] (regression to the mean)')
@@ -1156,10 +1156,10 @@ def _plot_calibration(plt: Any, frame: pd.DataFrame, head: str, fold: int, plot_
     axis.set_ylim(0.0, upper)
     axis.set_xlabel('prediction (mean) or truth')
     axis.set_ylabel('binned mean')
-    axis.set_title(f'Fold {fold} {head}: calibration of the predicted mean')
+    axis.set_title(f'Fold {fold} {head}: conditional means of truth and prediction')
     axis.legend(loc='upper left', fontsize=7, frameon=True)
     fig.tight_layout()
-    fig.savefig(plot_dir / f'{head}_calibration.png', dpi=150)
+    fig.savefig(plot_dir / f'{head}_conditional_means.png', dpi=150)
     plt.close(fig)
 
 

@@ -620,7 +620,7 @@ def write_oof_validation_diagnostics(
                 cohort_name,
                 cohort_samples,
                 minimum_tfx=0.0,
-                report_context=f"Calibration {cohort_name}",
+                report_context=f"Uncertainty {cohort_name}",
             )
             if cohort_subtypes is None or "tfx" not in cohort_subtypes.columns:
                 continue

@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from proteus.model import K_GAMMA, Y_MAX
+from proteus.model import K_GAMMA
 
 from analysis.estimands import MIN_CORRELATION_N, gene_spearman
 
@@ -27,7 +27,6 @@ __all__ = [
     'compute_cox_multivariate',
     'compute_cox_univariate',
     'compute_gene_variance',
-    'compute_geneset_score',
     'compute_logrank_p',
     'compute_onoff_confusion',
     'compute_subset_metrics',
@@ -58,7 +57,6 @@ __all__ = [
     'load_truth',
     'long_table_columns',
     'mdn_activity_odds_ratio_wide',
-    'mdn_monte_carlo_sample',
     'mdn_on_probability_wide',
     'mdn_pit_values_wide',
     'mdn_quantile_interval_wide',
@@ -82,14 +80,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _GENE_LISTS: Dict[str, List[str]] = {}
 _GENEFU_BRIDGE_CACHE: Optional[Tuple[Any, Any, Any]] = None
-
-# Targeted alias support only. These are not broad synonym expansions; they
-# exist to preserve the paper-path scoring behavior for a small number of known
-# mismatches between curated gene sets and some expression matrices.
-_TARGETED_GENE_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "TARP": ("CD3G",),
-}
-
 
 def benjamini_hochberg(p_values: Union[pd.Series, np.ndarray, Sequence[float]]) -> Union[pd.Series, np.ndarray]:
     """Benjamini-Hochberg FDR correction preserving Series index when present."""
@@ -164,51 +154,6 @@ def exact_paired_wilcoxon_pvalue(
     return float(extreme_count / (2 ** differences.size))
 
 
-def _augment_missing_gene_aliases(expr_df: pd.DataFrame) -> pd.DataFrame:
-    """Add a small set of deterministic fallback gene rows when absent.
-
-    The current analysis contract only needs one targeted fallback: if `TARP`
-    is absent but `CD3G` is present, expose a synthetic `TARP` row by copying
-    `CD3G`. This preserves older scoring expectations without introducing a
-    broad alias system that could silently duplicate many genes.
-    """
-    if expr_df.empty:
-        return expr_df.copy()
-
-    augmented = expr_df.copy()
-    augmented.index = pd.Index([str(gene_name) for gene_name in augmented.index])
-    for target_gene, source_candidates in _TARGETED_GENE_ALIASES.items():
-        if target_gene in augmented.index:
-            continue
-        for source_gene in source_candidates:
-            if source_gene in augmented.index:
-                augmented.loc[target_gene] = augmented.loc[source_gene]
-                break
-    return augmented
-
-
-def _resolve_expression_gene_rows(expr_df: pd.DataFrame, gene_list: Sequence[str]) -> List[str]:
-    """Resolve requested gene names against an expression matrix.
-
-    Resolution is exact-name first, then targeted fallback aliases. Returned
-    row labels are unique and preserve the requested gene-list order so mean
-    gene-set scores remain deterministic.
-    """
-    resolved_rows: List[str] = []
-    seen_rows: set[str] = set()
-    available_rows = {str(row_name) for row_name in expr_df.index}
-
-    for requested_gene in gene_list:
-        requested_name = str(requested_gene)
-        candidate_rows = (requested_name,) + _TARGETED_GENE_ALIASES.get(requested_name, ())
-        for candidate_row in candidate_rows:
-            if candidate_row in available_rows and candidate_row not in seen_rows:
-                resolved_rows.append(candidate_row)
-                seen_rows.add(candidate_row)
-                break
-    return resolved_rows
-
-
 def load_truth(cohort: str) -> pd.DataFrame:
     """Load truth expression: labels/<cohort>_Log2CPMplus1.tsv → wide DataFrame.
 
@@ -216,7 +161,8 @@ def load_truth(cohort: str) -> pd.DataFrame:
     """
     path = PROJECT_ROOT / "labels" / f"{cohort}_Log2CPMplus1.tsv"
     df = pd.read_csv(path, sep="\t", index_col=0)
-    return _augment_missing_gene_aliases(df)
+    df.index = pd.Index([str(gene_name) for gene_name in df.index])
+    return df
 
 
 def load_subtypes(cohort: str) -> pd.DataFrame:
@@ -2141,40 +2087,6 @@ def load_pluvicto_clinical() -> pd.DataFrame:
     return df
 
 
-def compute_geneset_score(
-    expr_df: pd.DataFrame,
-    gene_list: List[str],
-) -> pd.Series:
-    """Mean expression of *gene_list* genes for each sample.
-
-    Parameters
-    ----------
-    expr_df : pd.DataFrame
-        Genes × samples expression matrix.
-    gene_list : list of str
-        Gene symbols to average.
-
-    Returns
-    -------
-    pd.Series
-        Per-sample mean expression score, indexed by sample name.
-    """
-    if expr_df.empty:
-        return pd.Series(index=expr_df.columns, dtype=float)
-
-    augmented_expr = _augment_missing_gene_aliases(expr_df)
-    present = _resolve_expression_gene_rows(augmented_expr, gene_list)
-    if not present:
-        return pd.Series(index=augmented_expr.columns, dtype=float)
-
-    gene_frame = augmented_expr.loc[present]
-    gene_frame = gene_frame.loc[~gene_frame.isna().any(axis=1)]
-    if gene_frame.empty:
-        return pd.Series(index=augmented_expr.columns, dtype=float)
-
-    return gene_frame.mean(axis=0)
-
-
 def compute_cox_univariate(
     time: pd.Series,
     event: pd.Series,
@@ -2403,72 +2315,10 @@ def compute_logrank_p(
 # ---------------------------------------------------------------------------
 
 # The mixture's fixed gamma shape and label ceiling come from the model itself.
-_K_GAMMA = K_GAMMA
-_Y_MAX = Y_MAX
 
 
 # Seed of the expression draws behind score intervals; fixed so that reruns reproduce them.
 MDN_DRAW_SEED = 42
-
-
-def mdn_monte_carlo_sample(
-    pi_delta: pd.DataFrame,
-    pi_gamma: pd.DataFrame,
-    pi_normal: pd.DataFrame,
-    gamma_beta: pd.DataFrame,
-    normal_mean: pd.DataFrame,
-    normal_stdev: pd.DataFrame,
-    M: int = 100,
-    seed: int = 42,
-) -> List[pd.DataFrame]:
-    """Draw *M* independent expression matrices from the MDN posterior.
-
-    Each input is a genes x samples wide DataFrame sharing the same index
-    (gene names) and columns (sample names).
-
-    Returns a list of *M* DataFrames, each genes x samples, where each
-    element is an independent draw from the 3-component mixture
-    (hurdle at 0, Gamma(k=0.75, beta), Normal(mu, sigma^2)),
-    clamped to [0, Y_MAX].
-    """
-    genes = pi_delta.index
-    samples = pi_delta.columns
-    G, S = len(genes), len(samples)
-
-    # Convert to numpy arrays (G, S)
-    pd_arr = pi_delta.values.astype(np.float64)
-    pg_arr = pi_gamma.values.astype(np.float64)
-    pn_arr = pi_normal.values.astype(np.float64)
-    gb_arr = gamma_beta.values.astype(np.float64)
-    nm_arr = normal_mean.values.astype(np.float64)
-    ns_arr = normal_stdev.values.astype(np.float64)
-
-    rng = np.random.default_rng(seed)
-    draws: List[pd.DataFrame] = []
-
-    for m in range(M):
-        # Draw component indices: 0=hurdle, 1=gamma, 2=normal
-        u = rng.random((G, S))
-        cum_delta = pd_arr
-        cum_gamma = cum_delta + pg_arr
-        comp = np.where(u < cum_delta, 0, np.where(u < cum_gamma, 1, 2))
-
-        # Gamma: shape=K_GAMMA, scale=1/beta (numpy uses scale, not rate)
-        gamma_scale = np.where(gb_arr > 0, 1.0 / gb_arr, 1.0)
-        gamma_draw = rng.gamma(shape=_K_GAMMA, scale=gamma_scale, size=(G, S))
-
-        # Normal
-        normal_draw = rng.normal(loc=nm_arr, scale=np.maximum(ns_arr, 1e-8),
-                                 size=(G, S))
-
-        # Assemble: hurdle -> 0, gamma -> gamma_draw, normal -> normal_draw
-        x = np.where(comp == 0, 0.0,
-                      np.where(comp == 1, gamma_draw, normal_draw))
-        x = np.clip(x, 0.0, _Y_MAX)
-
-        draws.append(pd.DataFrame(x, index=genes, columns=samples))
-
-    return draws
 
 
 def mdn_quantile_interval_wide(

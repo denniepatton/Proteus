@@ -133,28 +133,57 @@ def test_target_gene_table_reports_counts(tmp_path):
 
 
 def test_gene_orders_are_seeded_and_panels_nested():
-    orders = bench.nested_gene_orders(31, n_orders=100, seed=3)
-    assert orders.shape == (100, 31) and np.array_equal(orders, bench.nested_gene_orders(31, 100, 3))
+    from analysis import panel_size
+
+    orders = panel_size.nested_gene_orders(31, n_orders=100, seed=3)
+    assert orders.shape == (100, 31) and np.array_equal(orders, panel_size.nested_gene_orders(31, 100, 3))
     assert all(sorted(order) == list(range(31)) for order in orders)
-    rng = np.random.default_rng(0)
-    standardised = rng.normal(size=(31, 6))
-    standardised[4, 2] = np.nan
-    scores = bench.panel_scores(standardised, orders, [31, 20, 10, 5, 1])
-    assert scores[:, 0, 0] == pytest.approx(np.full(100, standardised[:, 0].mean()))
-    assert scores[7, 4, 1] == pytest.approx(standardised[orders[7, 0], 1])
-    assert scores[7, 3, 1] == pytest.approx(standardised[orders[7, :5], 1].mean())
-    assert scores[:, 0, 2] == pytest.approx(np.full(100, np.nanmean(standardised[:, 2])))
+    standardised = np.random.default_rng(0).normal(size=(31, 6))
+    scores = panel_size.panel_scores(standardised, orders, [1, 5, 20, 31])
+    assert scores[:, 3, 0] == pytest.approx(np.full(100, standardised[:, 0].mean()))
+    assert scores[7, 0, 1] == pytest.approx(standardised[orders[7, 0], 1])
+    assert scores[7, 1, 1] == pytest.approx(standardised[orders[7, :5], 1].mean())
 
 
-def test_panel_size_series_start_from_one_full_panel_and_the_tissue_panel_is_the_ceiling():
-    cell = _synthetic_cell(n_patients=10)
-    member_rows = np.arange(4, 24)
-    orders = bench.nested_gene_orders(20, n_orders=12, seed=1)
-    table = bench.panel_size_cell(cell, member_rows, np.full(20, 4.0), np.full(20, 3.0), orders, [20, 5, 1]).set_index(["series", "panel_size"])["agreement"]
-    tissue, random_panel, confident = (table[name] for name in bench.PANEL_SERIES)
-    assert tissue[20] == pytest.approx(1.0) and tissue[1] < tissue[5] < 1.0
-    assert random_panel[20] == pytest.approx(confident[20]) and 0.5 < random_panel[20] < 1.0
-    assert random_panel[20] < tissue[20] and random_panel[1] < random_panel[20]
+def test_centred_correlation_removes_cohort_offsets_and_follows_the_resample():
+    from analysis import panel_size
+
+    rng = np.random.default_rng(1)
+    strata = np.array(["a"] * 8 + ["b"] * 6, dtype=object)
+    signal = rng.normal(size=14)
+    x = np.stack([signal + rng.normal(scale=0.3, size=14), rng.normal(size=14)])
+    y = signal.copy()
+    # A cohort offset in opposite directions makes the pooled correlation negative; centring recovers the shared signal.
+    x[0, strata == "b"] += 20.0
+    y[strata == "b"] -= 20.0
+    weights = panel_size._bootstrap_weights(strata, 3, seed=0)
+    assert weights[:, 0].tolist() == [1.0] * 14 and (weights[strata == "a"].sum(axis=0) == 8).all() and (weights[strata == "b"].sum(axis=0) == 6).all()
+    correlation = panel_size.centred_correlations(x, y, weights, strata)
+    assert np.corrcoef(x[0], y)[0, 1] < 0 and correlation[0, 0] > 0.8
+    centred = lambda values: values - np.where(strata == "a", values[strata == "a"].mean(), values[strata == "b"].mean())  # noqa: E731
+    assert correlation[1, 0] == pytest.approx(np.corrcoef(centred(x[1]), centred(y))[0, 1])
+    # A draw equals the correlation of the samples repeated as often as they were drawn.
+    repeated = np.repeat(np.arange(14), weights[:, 1].astype(int))
+    centred_draw = lambda values: values - np.where(strata[repeated] == "a", values[strata[repeated] == "a"].mean(), values[strata[repeated] == "b"].mean())  # noqa: E731
+    assert correlation[0, 1] == pytest.approx(np.corrcoef(centred_draw(x[0, repeated]), centred_draw(y[repeated]))[0, 1])
+
+
+def test_coherent_programs_and_recoverable_genes_are_found_in_development_data():
+    from analysis import panel_size
+
+    rng = np.random.default_rng(2)
+    strata = np.array(["a"] * 20 + ["b"] * 20, dtype=object)
+    factor = rng.normal(size=40)
+    coherent = factor + rng.normal(scale=0.7, size=(30, 40))
+    unrelated = rng.normal(size=(30, 40))
+    weights = panel_size._bootstrap_weights(strata, 200, seed=0)
+    assert np.percentile(panel_size.program_coherence(coherent, strata, weights)[1:], 2.5) > 0
+    assert np.percentile(panel_size.program_coherence(unrelated, strata, weights)[1:], 2.5) < 0
+    # Predictions that track ten genes and are noise for the rest: those ten are ranked first.
+    prediction = rng.normal(size=(30, 40))
+    prediction[:10] = coherent[:10] + rng.normal(scale=0.2, size=(10, 40))
+    order, correlation = panel_size.development_gene_order(prediction, coherent, strata)
+    assert set(order[:10]) == set(range(10)) and correlation[order[0]] > correlation[order[-1]]
 
 
 def test_matrix_cache_is_invalidated_when_the_input_changes(tmp_path, monkeypatch):
@@ -353,21 +382,6 @@ def test_panel_metric_values_equal_the_panel_point_estimates_and_intervals_resam
     assert intervals.at["Noise", "gvw_rho_ci_high"] < intervals.at["Proteus", "gvw_rho_ci_low"]
 
 
-def test_scores_on_retained_genes_equal_the_joint_scores_when_everything_is_retained():
-    from analysis.enrichment_utils import compute_retained_ssgsea_score_matrix, compute_ssgsea_score_matrix
-    rng = np.random.default_rng(0)
-    expression = pd.DataFrame(rng.gamma(2.0, 2.0, size=(600, 3)), index=[f"g{index}" for index in range(600)], columns=list("abc"))
-    gene_sets = {"first": [f"g{index}" for index in range(30)], "second": [f"g{index}" for index in range(100, 110)]}
-    retained = pd.DataFrame(True, index=expression.index, columns=expression.columns)
-    scores, counts = compute_retained_ssgsea_score_matrix(expression, retained, gene_sets, min_size=3)
-    joint = compute_ssgsea_score_matrix(expression, gene_sets, min_size=3)
-    assert np.allclose(scores.reindex_like(joint).to_numpy(), joint.to_numpy()) and counts.loc["second"].tolist() == [10, 10, 10]
-    # A set left with fewer than the minimum retained members has no score in that sample only.
-    retained.loc[gene_sets["second"][:8], "a"] = False
-    scores, counts = compute_retained_ssgsea_score_matrix(expression, retained, gene_sets, min_size=3)
-    assert np.isnan(scores.at["second", "a"]) and np.isfinite(scores.loc["second", ["b", "c"]]).all() and counts.at["second", "a"] == 2
-
-
 def test_sign_flip_test_detects_a_shared_shift_and_weighted_bh_spends_the_budget_on_weighted_genes():
     from analysis.paired_visits import sign_flip_test, weighted_benjamini_hochberg
     rng = np.random.default_rng(1)
@@ -492,21 +506,58 @@ def test_knn_votes_once_per_unit_and_never_for_relatives():
         knn.nearest_units(np.array([np.nan, np.nan]), bank[:5], units[:5])
 
 
-def test_score_only_ssgsea_equals_gseapy():
-    gseapy = pytest.importorskip("gseapy")
-    from analysis.enrichment_utils import compute_ssgsea_score_matrix, prepare_expression_matrix_for_scores
-
+def _score_fixture():
     rng = np.random.default_rng(0)
-    genes = [f"G{index}" for index in range(400)]
-    expression = pd.DataFrame(rng.gamma(2.0, 2.0, size=(400, 7)).round(2), index=genes, columns=[f"s{index}" for index in range(7)])
-    expression.iloc[:40] = 0.0
+    genes = pd.Index([f"G{index}" for index in range(400)])
+    expression = pd.DataFrame(rng.gamma(2.0, 2.0, size=(400, 7)), index=genes, columns=[f"s{index}" for index in range(7)])
     gene_sets = {f"SET{index}": list(rng.choice(genes, size=25, replace=False)) for index in range(6)}
+    return expression, gene_sets, genes
+
+
+def test_enrichment_score_equals_gseapy_and_is_a_property_of_one_sample():
+    gseapy = pytest.importorskip("gseapy")
+    from analysis import program_scores as ps
+
+    expression, gene_sets, genes = _score_fixture()
+    members = ps.program_members(gene_sets, genes, 10)
+    scores = ps.ssgsea_enrichment(expression, members, genes)
     reference = gseapy.ssgsea(
-        data=prepare_expression_matrix_for_scores(expression, context="test"), gene_sets=gene_sets, outdir=None, min_size=10,
-        max_size=500, no_plot=True, verbose=False,
-    ).res2d.pivot(index="Term", columns="Name", values="NES").apply(pd.to_numeric, errors="coerce")
-    scores = compute_ssgsea_score_matrix(expression, gene_sets, min_size=10)
-    pd.testing.assert_frame_equal(scores, reference, check_exact=True)
+        data=expression, gene_sets=gene_sets, outdir=None, min_size=10, max_size=500, no_plot=True, verbose=False,
+    ).res2d.pivot(index="Term", columns="Name", values="ES").astype(float)
+    assert np.allclose(scores.loc[reference.index, reference.columns], reference, rtol=1e-9, atol=1e-9)
+    # Fixed scale: a sample scores the same alone as beside the others, whereas gseapy's NES moves with its companions.
+    alone = ps.ssgsea_enrichment(expression[["s0"]], members, genes)
+    assert np.allclose(alone["s0"], scores["s0"])
+    # Tied genes share one rank, so the order in which genes are listed does not matter.
+    tied = expression.copy()
+    tied.iloc[:120] = 0.0
+    shuffled = tied.sample(frac=1.0, random_state=1)
+    assert np.allclose(ps.ssgsea_enrichment(tied, members, genes), ps.ssgsea_enrichment(shuffled, members, genes))
+
+
+def test_program_scores_share_one_universe_and_a_floored_reference(monkeypatch):
+    from analysis import program_scores as ps
+
+    expression, gene_sets, genes = _score_fixture()
+    truth = expression.copy()
+    truth.iloc[5, 2] = np.nan  # one RNA value missing: the gene leaves the universe for every table
+    universe = ps.ranking_universe(truth, expression)
+    assert len(universe) == 399 and "G5" not in universe
+    reference = pd.DataFrame({"mean": 4.0, "sd": 2.0, "n": 50}, index=genes)
+    reference.loc["G0", "sd"] = 0.01  # nearly invariant in the reference: held at the floor
+    monkeypatch.setattr(ps, "patient_reference", lambda: reference)
+    members = {"pair": ["G0", "G1"]}
+    scored = ps.standardized_scores(expression, members)
+    expected = ((expression.loc["G0"] - 4.0) / ps.VARIANCE_FLOOR + (expression.loc["G1"] - 4.0) / 2.0) / 2.0
+    assert np.allclose(scored.loc["pair"], expected)
+
+    tables = {key: pd.DataFrame(value, index=genes, columns=expression.columns) for key, value in zip(
+        ps.MDN_TABLE_KEYS, (0.0, 0.0, 1.0, 1.0, expression.to_numpy(), 1e-6),
+    )}
+    scores = ps.score_predictions(expression, gene_sets, universe, 10, mdn_tables=tables, n_draws=5, seed=0)
+    # Draws from distributions with no spread reproduce the score of the means, and the interval closes on it.
+    assert np.allclose(scores.ssgsea_mc_median, scores.ssgsea, rtol=1e-6) and np.allclose(scores.ssgsea_mc_q5, scores.ssgsea_mc_q95, rtol=1e-6)
+    assert ps.score_predictions(expression, gene_sets, universe, 10, mdn_tables=None, n_draws=5, seed=0).ssgsea_mc_median is None
 
 
 def test_benchmark_models_are_scored_on_shared_pairs():

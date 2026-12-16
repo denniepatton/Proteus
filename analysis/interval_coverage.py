@@ -1,4 +1,4 @@
-"""Empirical coverage of the raw central 90% predictive interval in every evaluated population (Calibration group)."""
+"""Empirical coverage of the raw central 90% predictive interval in every evaluated population (Uncertainty group)."""
 
 from __future__ import annotations
 
@@ -60,9 +60,9 @@ def run_interval_coverage(settings: RunSettings) -> List[str]:
     For each cohort: the inclusive fraction of RNA values with q05 <= RNA <=
     q95, as the equal-patient mean and pooled over gene-sample pairs, and the
     median interval width. Intervals are the model's own; nothing is
-    recalibrated. Admixture conditions are reported in Benchmarking_Patient/DepthTFx.
+    adjusted. Admixture conditions are reported in Benchmarking_Patient/DepthTFx.
     """
-    out_dir = settings.section_dir("Calibration/PI90Coverage")
+    out_dir = settings.section_dir("Uncertainty/PI90Coverage")
     tables = []
     oof = load_oof_fields(["truth", "ci_q5", "ci_q95"], settings.cache_dir)
     split = load_tds_split().set_index("Sample")

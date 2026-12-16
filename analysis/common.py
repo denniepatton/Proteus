@@ -71,7 +71,6 @@ __all__ = [
     'VALIDATION_GOI_BLCA',
     'VALIDATION_GOI_CRPC',
     'VALIDATION_GOI_SCLC',
-    'ambiguous_genes_to_drop',
     'ambiguous_sample_mask_for_gene',
     'analysis_safe_name',
     'apply_prefix_map',
@@ -123,7 +122,7 @@ MDN_PARAM_KEYS = (
 )
 ACTIVE_CALL_TARGET_PPV = 0.90
 INACTIVE_CALL_TARGET_NPV = 0.90
-DEFAULT_MONTE_CARLO_DRAWS = 100
+DEFAULT_MONTE_CARLO_DRAWS = 1000
 DOWNSTREAM_ACTIVE_DIM_THRESHOLD = 0.5
 CROSSCOHORT_DRAW_ORDER: Tuple[str, ...] = (
     "CRPC-RA",
@@ -233,7 +232,7 @@ def warn_substituted_input(description: str, missing: Path, stand_in: Path, note
 
 # Bumped whenever a bootstrap sub-analysis changes what it computes, so that outputs
 # of an older definition are never mistaken for current ones on resume.
-ANALYSIS_VERSION = "2026-revision-3"
+ANALYSIS_VERSION = "2026-revision-4"
 CALL_GENE_SETS = ("CancerSurfaceome", "DruggableGenome_Tier1")
 
 
@@ -245,6 +244,8 @@ class RunSettings:
     seed: int
     n_workers: int
     overwrite: bool = False
+    # Expression draws behind the Monte Carlo program scores (--montecarlo_draws).
+    montecarlo_draws: int = DEFAULT_MONTE_CARLO_DRAWS
 
     @property
     def cache_dir(self) -> Path:
@@ -260,7 +261,7 @@ def run_settings(args: argparse.Namespace) -> RunSettings:
     """Settings of the bootstrap sub-analyses for this command-line run."""
     return RunSettings(
         results_dir=results_root(), n_draws=args.bootstrap_draws, seed=args.bootstrap_seed,
-        n_workers=args.n_workers, overwrite=args.overwrite,
+        n_workers=args.n_workers, overwrite=args.overwrite, montecarlo_draws=args.montecarlo_draws,
     )
 
 
@@ -300,7 +301,7 @@ def input_fingerprint(paths: Iterable[Path], settings: RunSettings, section: str
             files.append([str(path), None, None])
     payload = {
         "section": section, "code": ANALYSIS_VERSION, "n_draws": settings.n_draws, "seed": settings.seed,
-        "aor_bound": aor_bound(), "files": files,
+        "montecarlo_draws": settings.montecarlo_draws, "aor_bound": aor_bound(), "files": files,
     }
     return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -715,42 +716,6 @@ def gene_level_ci_inputs(
 
 
 _DISCOVERY_AMBIGUOUS_DROP_MIN_FRACTION = 0.5
-
-
-def ambiguous_genes_to_drop(
-    activity_odds_ratio_wide: Optional[pd.DataFrame],
-    sample_names: Sequence[str],
-    *,
-    lower_threshold: Optional[float],
-    upper_threshold: Optional[float],
-) -> pd.Index:
-    """Return genes that are AOR-ambiguous in a majority of samples.
-
-    A (gene, sample) entry is ambiguous when its activity odds ratio falls inside
-    the band ``[lower_threshold, upper_threshold]``. A gene is dropped when at
-    least half of its non-missing samples are ambiguous. For the symmetric fixed
-    band (lower=-b, upper=b) this is exactly a per-gene median |AOR| <= b.
-    """
-    if (
-        activity_odds_ratio_wide is None
-        or lower_threshold is None
-        or upper_threshold is None
-        or not np.isfinite(lower_threshold)
-        or not np.isfinite(upper_threshold)
-    ):
-        return pd.Index([])
-
-    cols = [sample for sample in sample_names if sample in activity_odds_ratio_wide.columns]
-    if not cols:
-        return pd.Index([])
-
-    aor = activity_odds_ratio_wide[cols].apply(pd.to_numeric, errors="coerce")
-    valid = aor.notna()
-    ambiguous = (aor >= float(lower_threshold)) & (aor <= float(upper_threshold)) & valid
-    # Genes with no usable AOR (all-NaN) yield NaN fraction and are never dropped.
-    ambiguous_fraction = ambiguous.sum(axis=1) / valid.sum(axis=1).replace(0, np.nan)
-    drop_mask = ambiguous_fraction >= _DISCOVERY_AMBIGUOUS_DROP_MIN_FRACTION
-    return aor.index[drop_mask.fillna(False)]
 
 
 def ambiguous_sample_mask_for_gene(
@@ -1255,7 +1220,7 @@ def preflight_minimum_tfx_filters(group_names: Sequence[str], minimum_tfx: float
         group_name in {
             "Examples",
             "Benchmarking_Patient",
-            "Calibration",
+            "Uncertainty",
             "Validation_PDX",
             "Validation_Patient",
             "Discovery_Patient",

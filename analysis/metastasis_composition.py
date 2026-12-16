@@ -10,13 +10,13 @@ import numpy as np
 import pandas as pd
 
 from analysis.analysis_utils import (
-    _augment_missing_gene_aliases,
     compute_gene_variance,
     ensure_dir,
     format_pval,
+    MDN_DRAW_SEED,
     MIN_CORRELATION_N,
 )
-from analysis.enrichment_utils import compute_ssgsea_score_matrix as _compute_ssgsea_score_matrix
+from analysis.program_scores import SHORTLIST_MIN_SIZE, ranking_universe, score_expression, score_predictions
 from analysis.common import maybe, require_existing_path
 from analysis.crpc_ra import (
     CRPC_RA_BOOTSTRAP_RESAMPLES,
@@ -27,7 +27,6 @@ from analysis.crpc_ra import (
     CRPC_RA_METS_METADATA_PATH,
     CRPC_RA_PERMUTATION_RESAMPLES,
     CRPC_RA_SHORTLIST_DISPLAY,
-    median_shortlist_scores_from_draws,
 )
 from analysis.differential_expression import load_shortlist_sets
 from analysis.oof_diagnostics import generic_correlation_values, truth_pred_correlation_values
@@ -239,7 +238,7 @@ def _load_crpc_ra_met_expression() -> Optional[pd.DataFrame]:
     met_expr = pd.read_csv(CRPC_RA_METS_EXPRESSION_PATH, sep="\t", index_col=0)
     met_expr.index = pd.Index([str(gene_name) for gene_name in met_expr.index])
     met_expr.columns = pd.Index([str(column_name).strip() for column_name in met_expr.columns])
-    return _augment_missing_gene_aliases(met_expr)
+    return met_expr
 
 
 def _build_crpc_ra_met_info(columns: Sequence[str]) -> pd.DataFrame:
@@ -1024,7 +1023,8 @@ def run_crpc_ra_metastasis_composition_analysis(
     cohort_out: str,
     *,
     subtypes_df: Optional[pd.DataFrame],
-    pred_draws: Optional[List[pd.DataFrame]] = None,
+    mdn_tables: Optional[Dict[str, Any]] = None,
+    n_draws: int,
     overwrite: bool,
 ) -> None:
     analysis_out = ensure_dir(os.path.join(cohort_out, CRPC_RA_METS_ANALYSIS_DIRNAME))
@@ -1098,11 +1098,15 @@ def run_crpc_ra_metastasis_composition_analysis(
         for set_name, gene_list in shortlist_sets.items()
     }
 
-    truth_shortlist_scores = _compute_ssgsea_score_matrix(truth_aligned[selected_samples], shortlist_sets, min_size=3) if shortlist_sets else pd.DataFrame()
-    pred_shortlist_scores = _compute_ssgsea_score_matrix(pred_aligned[selected_samples], shortlist_sets, min_size=3) if shortlist_sets else pd.DataFrame()
+    # Blood RNA label, predictions, their draws and every metastasis are ranked over the same genes.
+    score_universe = ranking_universe(truth_aligned, pred_aligned, met_expr)
+    truth_program_scores = score_expression(truth_aligned, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE)
+    pred_program_scores = score_predictions(
+        pred_aligned, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE, mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED,
+    )
+    truth_shortlist_scores, pred_shortlist_scores = truth_program_scores.ssgsea, pred_program_scores.ssgsea
     pred_shortlist_scores_median = (
-        median_shortlist_scores_from_draws(pred_draws, selected_samples, genes=shared_genes)
-        if shortlist_sets else pd.DataFrame()
+        pred_program_scores.ssgsea_mc_median if pred_program_scores.ssgsea_mc_median is not None else pd.DataFrame()
     )
 
     patient_rows: List[Dict[str, Any]] = []
@@ -1161,7 +1165,8 @@ def run_crpc_ra_metastasis_composition_analysis(
         )
 
         if shortlist_sets and not truth_shortlist_scores.empty and not pred_shortlist_scores.empty and sample_name in truth_shortlist_scores.columns and sample_name in pred_shortlist_scores.columns:
-            patient_met_scores = _compute_ssgsea_score_matrix(patient_met_expr, shortlist_sets, min_size=3)
+            patient_met_program_scores = score_expression(patient_met_expr, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE)
+            patient_met_scores = patient_met_program_scores.ssgsea
             if not patient_met_scores.empty:
                 for pathway_name in patient_met_scores.index.intersection(truth_shortlist_scores.index).intersection(pred_shortlist_scores.index):
                     display_name = CRPC_RA_SHORTLIST_DISPLAY.get(pathway_name, pathway_name)
@@ -1193,6 +1198,9 @@ def run_crpc_ra_metastasis_composition_analysis(
                         "met_score_mean": float(met_score_values.mean()),
                         "met_score_sd": float(met_score_values.std(ddof=0)),
                         "met_score_range": float(met_score_values.max() - met_score_values.min()),
+                        "pred_score_standardized": float(pred_program_scores.standardized.loc[pathway_name, sample_name]),
+                        "truth_score_standardized": float(truth_program_scores.standardized.loc[pathway_name, sample_name]),
+                        "met_score_standardized_mean": float(patient_met_program_scores.standardized.loc[pathway_name].mean()),
                     }
                     if patient_id in sampling_meta.index:
                         path_row.update(sampling_meta.loc[patient_id].to_dict())
