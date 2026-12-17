@@ -11,4 +11,4 @@ manuscript_model_signals-tss   TDS, promoter signal tracks with the TSS and refe
 manuscript_model_point         TDS, full inputs with a deterministic point head
 
 A model is released by copying results_training/<experiment>/full_train/final_model.pt and model_config.json here.
-Weights are tied to the Triton outputs and the stored encoding described in the main README.
+Weights are tied to the Triton outputs and the stored encoding described in docs/inputs_and_stores.md.

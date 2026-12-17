@@ -514,11 +514,12 @@ def _score_fixture():
     return expression, gene_sets, genes
 
 
-def test_enrichment_score_equals_gseapy_and_is_a_property_of_one_sample():
+def test_enrichment_score_equals_gseapy_and_is_a_property_of_one_sample(monkeypatch):
     gseapy = pytest.importorskip("gseapy")
     from analysis import program_scores as ps
 
     expression, gene_sets, genes = _score_fixture()
+    monkeypatch.setattr(ps, "patient_reference", lambda: pd.DataFrame({"mean": 4.0, "sd": 2.0, "n": 50}, index=genes))
     members = ps.program_members(gene_sets, genes, 10)
     scores = ps.ssgsea_enrichment(expression, members, genes)
     reference = gseapy.ssgsea(
@@ -558,6 +559,24 @@ def test_program_scores_share_one_universe_and_a_floored_reference(monkeypatch):
     # Draws from distributions with no spread reproduce the score of the means, and the interval closes on it.
     assert np.allclose(scores.ssgsea_mc_median, scores.ssgsea, rtol=1e-6) and np.allclose(scores.ssgsea_mc_q5, scores.ssgsea_mc_q95, rtol=1e-6)
     assert ps.score_predictions(expression, gene_sets, universe, 10, mdn_tables=None, n_draws=5, seed=0).ssgsea_mc_median is None
+
+
+def test_a_program_is_scored_only_on_enough_genes_that_have_reference_parameters(monkeypatch):
+    from analysis import program_scores as ps
+
+    expression, _, genes = _score_fixture()
+    reference = pd.DataFrame({"mean": 4.0, "sd": 2.0, "n": 50}, index=genes.drop(["G2", "G12"]))
+    monkeypatch.setattr(ps, "patient_reference", lambda: reference)
+    gene_sets = {"thin": ["G0", "G1", "G2", "absent"], "kept": ["G10", "G11", "G12", "G13"]}
+    # "thin" has three genes in the universe but two in the reference: below the minimum of 3, it has no score of either kind.
+    scores = ps.score_expression(expression, gene_sets, genes, 3)
+    membership = scores.membership.set_index("program")
+    assert membership.loc["thin", ["n_listed", "n_in_universe", "n_reference_eligible", "n_scored"]].tolist() == [4, 3, 2, 0]
+    assert membership.loc["kept", ["n_in_universe", "n_reference_eligible", "n_scored"]].tolist() == [4, 3, 3]
+    assert list(scores.ssgsea.index) == list(scores.standardized.index) == ["kept"]
+    # Both scores of a program use the same genes.
+    assert ps.program_members(gene_sets, genes, 3) == {"kept": ["G10", "G11", "G13"]}
+    assert np.allclose(scores.standardized.loc["kept"], ((expression.loc[["G10", "G11", "G13"]] - 4.0) / 2.0).mean(axis=0))
 
 
 def test_benchmark_models_are_scored_on_shared_pairs():

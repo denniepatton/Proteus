@@ -1,7 +1,9 @@
 """Checks on the manuscript inputs themselves: independence, condition grid and the CUP joins.
 
-These read the repository's split, label, reference and prediction files, so
-they run where those files are (the analysis node).
+The split, label and reference files are in the repository. Tests marked
+``predictions`` also read generated prediction files (``results_holdout/``,
+``results_training/``), which are not: they are skipped where those files
+are absent and can be left out with ``pytest -m "not predictions"``.
 """
 
 import numpy as np
@@ -9,7 +11,14 @@ import pandas as pd
 import pytest
 
 from analysis import cohorts
-from analysis.comparators import load_method_matrix
+from analysis.comparators import load_method_matrix, method_path, tds_fold_prediction_path
+from analysis.cohorts import PROJECT_ROOT, TDS_FOLDS
+
+
+def _require_predictions(*paths) -> None:
+    absent = [str(path.relative_to(PROJECT_ROOT)) for path in paths if not path.exists()]
+    if absent:
+        pytest.skip(f"generated predictions not present: {', '.join(absent)}")
 
 
 @pytest.fixture(scope="module")
@@ -17,7 +26,9 @@ def pha_conditions() -> pd.DataFrame:
     return cohorts.condition_table(list(cohorts.load_pha_metrics().index))
 
 
+@pytest.mark.predictions
 def test_no_held_out_unit_entered_tds_training(tmp_path_factory):
+    _require_predictions(method_path("XGBoost", "PHS"), *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS])
     phs_samples = list(load_method_matrix("XGBoost", "PHS", tmp_path_factory.mktemp("cache")).columns)
     audit = cohorts.leakage_audit(
         phs_samples, list(cohorts.load_pha_metrics().index), cohorts.read_oof_sample_folds(), cohorts.read_comparator_training_counts(),
@@ -29,8 +40,9 @@ def test_no_held_out_unit_entered_tds_training(tmp_path_factory):
 def test_tds_split_units():
     split = cohorts.load_tds_split()
     units = cohorts.training_units(split)
-    assert split.groupby("Cohort").size().to_dict() == {"CRPC-RA": 34, "PC-PDX": 20, "PHT": 80, "SCLC": 16, "SCLC-PDX": 20}
-    assert len(units) == 90 and not units["unit"].duplicated().any()
+    assert split.groupby("Cohort").size().to_dict() == {"CRPC-RA": 34, "HD-L": 10, "PC-PDX": 20, "PHT": 80, "SCLC": 16, "SCLC-PDX": 20}
+    # Healthy donors and mixtures carry no tumor RNA of their own: 90 independent tumor-labelled units remain.
+    assert len(units) == 90 and not units["unit"].duplicated().any() and "HD-L" not in set(units["Cohort"])
     assert not set(cohorts.reserved_crpc_ra_patients()) & set(split["Sample"])
     assert len(cohorts.reserved_crpc_ra_patients()) == 14
 
@@ -48,7 +60,9 @@ def test_admixture_grid_is_complete_except_one_infeasible_arm(pha_conditions):
     assert pha_conditions["achieved_depth"].notna().all() and pha_conditions["achieved_tfx"].notna().all()
 
 
+@pytest.mark.predictions
 def test_original_depth_patients_have_measured_depth_and_tumor_fraction():
+    _require_predictions(method_path("XGBoost", "CRPC-WCDT"), method_path("XGBoost", "BLCA-RA"))
     for cohort, n_patients in (("CRPC-WCDT", 13), ("BLCA-RA", 8)):
         samples = load_method_matrix("XGBoost", cohort).columns
         conditions = cohorts.condition_table(list(samples), cohort=cohort)
@@ -56,9 +70,11 @@ def test_original_depth_patients_have_measured_depth_and_tumor_fraction():
         assert conditions["achieved_depth"].notna().all() and conditions["parental_tfx"].notna().all()
 
 
+@pytest.mark.predictions
 def test_cup_populations_come_from_the_keys(tmp_path):
     from analysis import cup_analysis
 
+    _require_predictions(method_path("Proteus", "CUP"))
     prediction, aor, _, truth, patients, markers = cup_analysis._load_inputs(tmp_path)
     audit = pd.read_csv(tmp_path / "patient_join_audit.tsv", sep="\t", index_col=0)
     counts = pd.read_csv(tmp_path / "population_counts.tsv", sep="\t").iloc[0]
@@ -75,9 +91,11 @@ def test_cup_populations_come_from_the_keys(tmp_path):
     assert np.isfinite(aor.to_numpy()).any()
 
 
+@pytest.mark.predictions
 def test_pluvicto_pairs_keep_specimen_specific_values():
     from analysis.crpc_ra import pluvicto_pair_table
 
+    _require_predictions(*[PROJECT_ROOT / "results_holdout" / "BioDVN" / cohort / "predictions_tumor.tsv" for cohort in ("CRPC-RA", "CRPC-Pluvicto")])
     pairs = pluvicto_pair_table()
     assert len(pairs) == 14 and not pairs["in_tds_training"].any()
     paired = pairs.loc[pairs["paired"]]

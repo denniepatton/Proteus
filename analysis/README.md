@@ -50,7 +50,7 @@ trained on and reported but do not enter the objective. Dropout was then set to
 the unseen lineage better than the sweep's 0.1 (GVW-CRPS 1.132 against 1.142).
 Earlier sweeps used a CRPS-skill objective
 against a gene climatology and, for some, a second GVW-r objective. Full
-definitions are in the main README (Training, Hyperparameter search).
+definitions are in [docs/training.md](../docs/training.md).
 
 **Training.** `scripts/slurm/train_final.sh` ran 5-fold cross-validation and
 full training of the TDS model and of its six ablations (`tds-no-seq`,
@@ -388,7 +388,16 @@ GPU steps are marked.
 # 0. Checks (about a minute)
 python -m pytest tests/test_analysis_estimands.py tests/test_analysis_pipeline.py tests/test_analysis_inputs.py -q
 
-# 1. Predictions that the analyses read
+# 1. Compile every configured cohort into a fresh Zarr directory (PHA, 807 libraries, is by far the largest)
+export PROTEUS_ZARR_DIR=/scratch/proteus_zarr
+for config in configs/datasets/*.yaml; do
+  python -m proteus compile "$config" --overwrite --workers 4 && python -m proteus verify "$config"
+done
+
+# 1b. Optional: retrain instead of using the released weights in trained_models/
+ACCOUNT=<account> PARTITION=<partition> GRES=<gres> ./scripts/slurm/train_final.sh all ablations
+
+# 1c. Predictions that the analyses read
 ACCOUNT=<account> PARTITION=<partition> GRES=<gres> \
   ./scripts/slurm/predict_final.sh all                                     # SLURM, one GPU job per released TDS model:
                                                                            # every dataset except PHT -> results_holdout/BioDVN*/<dataset>/

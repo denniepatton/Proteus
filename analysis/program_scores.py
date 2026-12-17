@@ -13,6 +13,7 @@ a sample's score does not move with the other samples scored beside it:
   with the mean and s.d. of each gene in the tumor RNA of the TDS patients,
   ``(x - mean) / max(sd, VARIANCE_FLOOR)``. The same parameters serve
   measured and predicted expression, and a single new sample can be scored.
+  The parameters are the released table ``REFERENCE_PATH``.
 
 Measured RNA, predicted means and every draw of one analysis are ranked on
 one gene universe (``ranking_universe``), and a set's members are its genes
@@ -37,7 +38,7 @@ from proteus.model.mdn import K_GAMMA, Y_MAX
 
 __all__ = [
     "VARIANCE_FLOOR", "FLOOR_SENSITIVITY", "SHORTLIST_MIN_SIZE", "HALLMARK_MIN_SIZE", "REFERENCE_PATH", "SSGSEA_WEIGHT", "PROGRAM_SCORE_LABELS", "MDN_TABLE_KEYS", "ProgramScores",
-    "patient_reference", "ranking_universe", "program_members", "ssgsea_enrichment", "standardized_scores",
+    "patient_reference", "build_patient_reference", "ranking_universe", "program_members", "membership_table", "ssgsea_enrichment", "standardized_scores",
     "iter_mdn_draws", "score_expression", "score_predictions", "floor_sensitivity", "concat_scores", "write_score_tables",
 ]
 
@@ -66,6 +67,8 @@ class ProgramScores:
     """Scores of one expression source (programs x samples); the Monte Carlo tables exist for predictions with mixture parameters."""
     ssgsea: pd.DataFrame
     standardized: pd.DataFrame
+    # Genes listed, mapped, reference-eligible and scored per program (``membership_table``).
+    membership: pd.DataFrame
     ssgsea_mc_median: Optional[pd.DataFrame] = None
     ssgsea_mc_q5: Optional[pd.DataFrame] = None
     ssgsea_mc_q95: Optional[pd.DataFrame] = None
@@ -81,11 +84,27 @@ class ProgramScores:
 
 @lru_cache(maxsize=None)
 def patient_reference() -> pd.DataFrame:
+    """The released reference: mean, s.d. and patient count of every gene, indexed by gene.
+
+    Read from ``REFERENCE_PATH``, the one table every score uses, so that a
+    score computed here, in the manuscript analyses or by a user is on the
+    same scale. The table is read once per run and must not be modified.
+    """
+    reference = pd.read_csv(REFERENCE_PATH, sep="\t", index_col="gene")
+    missing = {"mean", "sd", "n"}.difference(reference.columns)
+    if missing or reference.index.has_duplicates:
+        raise ValueError(f"{REFERENCE_PATH} must list each gene once with columns mean, sd and n (missing: {sorted(missing)}).")
+    reference.index = reference.index.astype(str)
+    return reference
+
+
+def build_patient_reference() -> pd.DataFrame:
     """Mean, s.d. and count of every gene in the tumor RNA of the TDS patients (CRPC-RA and SCLC).
 
     Patients only: xenograft tumors add expression variability that comes
     from the model system (no human stroma, specimen handling), not from
-    patient tumors. The table is read once per run and must not be modified.
+    patient tumors. This derives the released table from the split and the
+    RNA labels; scoring reads the released table (``patient_reference``).
     """
     units = training_units()
     profiles = []
@@ -120,11 +139,41 @@ def ranking_universe(*tables: pd.DataFrame) -> pd.Index:
     return genes
 
 
+def _reference_genes() -> set:
+    reference = patient_reference()
+    return set(reference.index[np.isfinite(reference["mean"]) & np.isfinite(reference["sd"])])
+
+
 def program_members(gene_sets: Mapping[str, Sequence[str]], universe: pd.Index, min_size: int) -> Dict[str, List[str]]:
-    """Each program's genes within ``universe``, for the programs keeping at least ``min_size`` of them."""
-    present = set(universe)
-    members = {name: [gene for gene in dict.fromkeys(str(gene) for gene in genes) if gene in present] for name, genes in gene_sets.items()}
+    """The scored genes of each program, for the programs keeping at least ``min_size`` of them.
+
+    A gene is scored when it is in ``universe`` and has reference
+    parameters. Both conditions are applied before the size requirement,
+    and the one membership serves every score, so a program's ssGSEA and
+    standardized scores are of the same genes and never of fewer than
+    ``min_size``.
+    """
+    eligible = set(universe) & _reference_genes()
+    members = {name: [gene for gene in dict.fromkeys(str(gene) for gene in genes) if gene in eligible] for name, genes in gene_sets.items()}
     return {name: genes for name, genes in members.items() if len(genes) >= min_size}
+
+
+def membership_table(gene_sets: Mapping[str, Sequence[str]], universe: pd.Index, min_size: int) -> pd.DataFrame:
+    """Per program: genes listed, mapped to the ranking universe, with reference parameters, and scored."""
+    in_universe, with_reference = set(universe), _reference_genes()
+    rows = []
+    for name, genes in gene_sets.items():
+        listed = list(dict.fromkeys(str(gene) for gene in genes))
+        mapped = [gene for gene in listed if gene in in_universe]
+        eligible = [gene for gene in mapped if gene in with_reference]
+        scored = len(eligible) >= min_size
+        rows.append({
+            "program": name, "n_listed": len(listed), "n_in_universe": len(mapped), "n_reference_eligible": len(eligible),
+            "n_scored": len(eligible) if scored else 0, "min_size": min_size, "scored": scored,
+            "not_in_universe": ",".join(gene for gene in listed if gene not in in_universe),
+            "without_reference": ",".join(gene for gene in mapped if gene not in with_reference),
+        })
+    return pd.DataFrame(rows)
 
 
 def _membership(members: Mapping[str, Sequence[str]], universe: pd.Index) -> np.ndarray:
@@ -175,16 +224,15 @@ def standardized_scores(
 ) -> pd.DataFrame:
     """Mean reference-standardised expression (programs x samples) of each program's genes.
 
-    A member without reference parameters is left out of its program's
-    mean, for measured and predicted expression alike.
+    ``members`` come from ``program_members``, so every gene has reference
+    parameters; a gene without them is an error, not a silent omission.
     """
     reference = patient_reference()
     rows = {}
     for name, genes in members.items():
-        genes = [gene for gene in genes if gene in reference.index and np.isfinite(reference.at[gene, "sd"])]
-        if not genes:
-            rows[name] = pd.Series(np.nan, index=expression.columns)
-            continue
+        absent = [gene for gene in genes if gene not in reference.index or not np.isfinite(reference.at[gene, "sd"])]
+        if absent:
+            raise ValueError(f"{name}: members without reference parameters: {absent}")
         centre = reference.loc[genes, "mean"].to_numpy(dtype=np.float64)[:, None]
         scale = np.maximum(reference.loc[genes, "sd"].to_numpy(dtype=np.float64), floor)[:, None]
         rows[name] = pd.Series(((expression.loc[genes].to_numpy(dtype=np.float64) - centre) / scale).mean(axis=0), index=expression.columns)
@@ -217,7 +265,10 @@ def score_expression(expression: pd.DataFrame, gene_sets: Mapping[str, Sequence[
     """The scores of measured expression, or of predicted means without mixture parameters."""
     members = program_members(gene_sets, universe, min_size)
     expression = expression.reindex(universe)
-    return ProgramScores(ssgsea=ssgsea_enrichment(expression, members, universe), standardized=standardized_scores(expression, members))
+    return ProgramScores(
+        ssgsea=ssgsea_enrichment(expression, members, universe), standardized=standardized_scores(expression, members),
+        membership=membership_table(gene_sets, universe, min_size),
+    )
 
 
 def score_predictions(
@@ -282,15 +333,20 @@ def concat_scores(parts: Sequence[ProgramScores]) -> ProgramScores:
         tables = [getattr(part, name) for part in parts if getattr(part, name) is not None]
         return pd.concat(tables, axis=1) if tables else None
 
-    return ProgramScores(**{name: joined(name) for name in ("ssgsea", "standardized", "ssgsea_mc_median", "ssgsea_mc_q5", "ssgsea_mc_q95")})
+    # Cohorts scored together share their universe and gene sets, hence their membership.
+    return ProgramScores(
+        membership=parts[0].membership,
+        **{name: joined(name) for name in ("ssgsea", "standardized", "ssgsea_mc_median", "ssgsea_mc_q5", "ssgsea_mc_q95")},
+    )
 
 
 def write_score_tables(
     out_dir: Path, predicted: ProgramScores, truth: Optional[ProgramScores] = None, sensitivity: Optional[pd.DataFrame] = None,
 ) -> None:
-    """Write ``scores_{predicted,truth}_<score>.tsv`` and the variance-floor sensitivity table into ``out_dir``."""
+    """Write ``scores_{predicted,truth}_<score>.tsv``, the program membership and the variance-floor sensitivity table into ``out_dir``."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    predicted.membership.to_csv(out_dir / "program_membership.tsv", sep="\t", index=False)
     for source, scores in (("predicted", predicted), ("truth", truth)):
         if scores is None:
             continue
@@ -301,7 +357,7 @@ def write_score_tables(
 
 
 def main() -> None:
-    reference = patient_reference()
+    reference = build_patient_reference()
     REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
     reference.to_csv(REFERENCE_PATH, sep="\t", float_format="%.6g")
     print(f"Wrote {REFERENCE_PATH}: {len(reference):,} genes from {int(reference['n'].max())} TDS patients")

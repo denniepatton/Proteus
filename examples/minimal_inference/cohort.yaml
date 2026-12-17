@@ -1,4 +1,4 @@
-# One CRPC-RA cfDNA sample (23-008) cut down to about 150 genes; see README.md.
+# One CRPC-RA cfDNA sample (23-008) cut down to 131 genes; see README.md.
 name: minimal_inference
 
 # Profile directories, relative to --input-dir (this folder)

@@ -42,5 +42,10 @@ analysis = [
 [project.scripts]
 proteus = "proteus.cli:main"
 
+[tool.pytest.ini_options]
+markers = [
+    "predictions: reads generated prediction files that are not in the repository (skipped when absent)",
+]
+
 [tool.setuptools.packages.find]
 include = ["proteus*"]

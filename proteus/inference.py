@@ -60,11 +60,12 @@ def _head_columns(outputs: Dict, head: str) -> Dict[str, torch.Tensor]:
 
 
 @torch.no_grad()
-def predict(model: BioDVN, zarr_paths: Sequence[Path], out_dir: Path, device: torch.device, workers: int) -> None:
+def predict(model: BioDVN, zarr_paths: Sequence[Path], out_dir: Path, device: torch.device, workers: int = 0) -> None:
     """Write ``predictions_tumor.tsv`` and ``predictions_background.tsv`` (rows: gene, one block per sample).
 
-    ``workers`` is the number of data-loader processes reading each store;
-    it changes the speed of prediction, not its values.
+    ``workers`` is the number of data-loader processes reading each store
+    (0, the default, reads in the calling process); it changes the speed
+    of prediction, not its values.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     columns: Dict[str, Dict[str, list]] = {

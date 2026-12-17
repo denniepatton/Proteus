@@ -17,6 +17,7 @@ cohort.yaml                 dataset description (no labels)
 TSS/23-008/                 Triton window-mode outputs: signal profiles (131 genes), feature table (all genes)
 GB/23-008/                  Triton region-mode feature table (all genes)
 expected_predictions.tsv    predictions_tumor.tsv of the commands below
+check_predictions.py        compares new predictions with the expected ones
 ```
 
 Run from the repository root (a few seconds on a CPU):
@@ -25,23 +26,15 @@ Run from the repository root (a few seconds on a CPU):
 python -m proteus compile examples/minimal_inference/cohort.yaml \
     --input-dir examples/minimal_inference --zarr-dir /tmp/proteus_example_zarr
 python -m proteus predict --dataset examples/minimal_inference/cohort.yaml \
-    --zarr-dir /tmp/proteus_example_zarr --out /tmp/proteus_example
+    --zarr-dir /tmp/proteus_example_zarr --out /tmp/proteus_example --device cpu --workers 0
+python examples/minimal_inference/check_predictions.py /tmp/proteus_example/predictions_tumor.tsv
 ```
 
-and compare with the expected output:
-
-```bash
-python - <<'PY'
-import pandas as pd
-new = pd.read_csv("/tmp/proteus_example/predictions_tumor.tsv", sep="\t", index_col=0)
-expected = pd.read_csv("examples/minimal_inference/expected_predictions.tsv", sep="\t", index_col=0)
-columns = [column for column in expected.columns if column != "sample"]
-print("largest difference:", (new.loc[expected.index, columns] - expected[columns]).abs().max().max())
-PY
-```
-
-Differences of about 1e-5 between machines (CPU against GPU, PyTorch versions)
-are expected; anything larger means the installation or the inputs differ.
+`--workers 0` reads the store in the main process, which is all 131 genes need
+and works where multiprocessing is restricted. The check prints the largest
+difference per output column and fails when any exceeds 1e-4: machines differ
+by a few 1e-5 (CPU against GPU, PyTorch versions), while a wrong model or
+input differs by far more.
 
 `predict` uses `production_model` unless `--model` is given. This patient is one
 of the training samples of `production_model`, so the example checks the
