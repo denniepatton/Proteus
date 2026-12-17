@@ -11,7 +11,8 @@ It works in two steps. [Triton](https://github.com/denniepatton/Triton) first
 summarises the cfDNA fragments around each gene; Proteus then turns those
 summaries into expression predictions with a released, pre-trained model.
 This guide takes you from installation to predictions on your own samples;
-training your own model and reproducing the accompanying manuscript are
+fine-tuning a model and reproducing the accompanying
+[manuscript](https://www.biorxiv.org/content/10.64898/2026.02.10.705188v2) are
 covered at the end.
 <br clear="all"/>
 
@@ -177,8 +178,10 @@ expressed (the Normal).
 If you want a yes-or-no call of whether a gene is active, `pi_normal` gives the
 model's belief that it is. A convenient scale is the activity odds ratio,
 AOR = log₂(π_normal / (1 − π_normal)): call a gene active above a chosen bound,
-inactive below its negative, and make no call in between. The manuscript uses
-a bound of 3.
+inactive below its negative, and make no call in between. Proteus does not
+prescribe that bound. Any threshold on the AOR, or on another confidence
+measure such as the interval width, should be calibrated and validated on your
+own data for the genes and purpose you have in mind.
 
 Two limits to keep in mind. Predictions are most reliable for samples with a
 higher tumor fraction and sequencing depth, and the intervals widen where a
@@ -243,14 +246,16 @@ a version that carries the predictive uncertainty into the score.
 
 ## Training and fine-tuning
 
-If you have cfDNA samples with matched tumor RNA-seq, you can train your own
-model, either on your samples alone or together with the bundled cohorts, or
-fine-tune the released weights on them. The steps are: compile the samples
-with their expression labels, list them in a split file, and write an
-experiment YAML. The released
+The released models cover most uses. If you have cfDNA samples with matched
+tumor RNA-seq, you can also adapt Proteus to them, most simply by fine-tuning
+the released weights on your samples; training a new model on your own data
+alone is possible too. The steps are: compile the samples with their
+expression labels, list them in a split file, and write an experiment YAML.
+The released
 [configs/experiments/production.yaml](configs/experiments/production.yaml) is
-a good starting point; adding `init_weights: trained_models/production_model.pt`
-to it fine-tunes instead of training from scratch. Then:
+a good starting point, and adding
+`init_weights: trained_models/production_model.pt` to it fine-tunes the
+released model instead of training from scratch. Then:
 
 ```bash
 pip install -e '.[train]'
@@ -270,9 +275,11 @@ Everything behind the manuscript is documented in
 were held out, how the models were chosen, the comparator methods, every
 statistic, and the commands that regenerate each figure and table.
 
-In outline, reproduction has three steps: compile every cohort in
-`configs/datasets/`, predict with `manuscript_model`
-(`scripts/slurm/predict_final.sh all`), and run
+The sequencing data of the manuscript's cohorts are not distributed with this
+repository; they must be obtained from their controlled-access sources and
+processed with Triton first. With those outputs in place, reproduction has
+three steps: compile every cohort in `configs/datasets/`, predict with
+`manuscript_model` (`scripts/slurm/predict_final.sh all`), and run
 `python analysis/run_full_analysis.py --group all`.
 
 ## The Pantheon
@@ -285,8 +292,8 @@ predicts tumor subtypes and their proportions.
 
 ## Citation
 
-If you use Proteus, please cite the accompanying manuscript (reference to be
-added on publication) and this repository.
+If you use Proteus, please cite the preprint, pending formal publication:
+[bioRxiv, doi:10.64898/2026.02.10.705188](https://www.biorxiv.org/content/10.64898/2026.02.10.705188v2).
 
 ## Contact
 

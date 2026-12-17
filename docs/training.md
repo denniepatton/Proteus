@@ -6,8 +6,7 @@ SLURM launchers and the Optuna search. The model itself is described in
 
 ## Training
 
-Train on your own matched cfDNA and tumor RNA-seq, alone or added to the bundled
-cohorts, by compiling the samples with their labels (`labels.tumor_exp`, a genes ×
+Train on your own matched cfDNA and tumor RNA-seq by compiling the samples with their labels (`labels.tumor_exp`, a genes ×
 samples table of log₂(CPM + 1); `labels.tfx` is optional and used for reporting
 only), listing them in a split TSV and pointing an experiment YAML at it. To
 **fine-tune** instead of training from scratch, add a top-level
