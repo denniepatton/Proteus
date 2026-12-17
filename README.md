@@ -2,18 +2,23 @@
 
 **Tumor gene expression from cell-free DNA whole-genome sequencing, with uncertainty.**
 
-Proteus predicts the tumor mRNA abundance of every gene, in log₂(CPM + 1), as a
-probability distribution, from standard-depth cfDNA whole-genome sequencing. It
-runs on the outputs of [Triton](https://github.com/denniepatton/Triton) with
-released weights. No tumor-fraction estimate or matched RNA-seq is required for
-inference. The methods and their evaluation are described in the accompanying
-manuscript (see [Citation](#citation)).
+Proteus reads standard-depth whole-genome sequencing of cell-free DNA and
+predicts how strongly each gene is expressed in the tumor. For every gene and
+sample it returns a full probability distribution of expression, in
+log₂(CPM + 1), so each prediction comes with its own measure of confidence.
+
+It works in two steps. [Triton](https://github.com/denniepatton/Triton) first
+summarises the cfDNA fragments around each gene; Proteus then turns those
+summaries into expression predictions with a released, pre-trained model.
+This guide takes you from installation to predictions on your own samples;
+training your own model and reproducing the accompanying manuscript are
+covered at the end.
 <br clear="all"/>
 
 ## Installation
 
-Python ≥ 3.10 and PyTorch ≥ 2.3. Install a PyTorch build for your platform
-([pytorch.org](https://pytorch.org)), then:
+Proteus needs Python ≥ 3.10 and PyTorch ≥ 2.3. Install a PyTorch build for
+your platform first ([pytorch.org](https://pytorch.org)), then Proteus itself:
 
 ```bash
 git clone https://github.com/denniepatton/Proteus.git
@@ -21,21 +26,26 @@ cd Proteus
 pip install -e .
 ```
 
-That is all prediction needs; it runs on a GPU when one is available and on a
-CPU otherwise. Optional extras:
+That is everything prediction needs. It uses a GPU when one is available and
+runs on a CPU otherwise. Two optional extras add the packages for the rest of
+the repository:
 
 ```bash
 pip install -e '.[train]'      # training and hyperparameter search
 pip install -e '.[analysis]'   # program scores, manuscript analyses, interpretation, tests
 ```
 
-`micromamba create -f environment.yml` builds a complete GPU environment
-(CUDA 12.1 PyTorch, the R packages of the analyses, all extras).
+If you would rather start from a complete GPU environment,
+`micromamba create -f environment.yml` builds one with CUDA 12.1 PyTorch, the R
+packages used by the analyses and both extras.
 
 ## Run the example
 
-[examples/minimal_inference/](examples/minimal_inference/) holds one cfDNA
-sample cut down to 131 genes. From the repository root:
+Before using your own data, check the installation with the bundled example:
+one cfDNA sample, cut down to 131 genes so that it runs in seconds on a laptop.
+[examples/minimal_inference/](examples/minimal_inference/) holds its Triton
+outputs. The first command converts them into the format Proteus reads, and
+the second predicts expression. Run both from the repository root:
 
 ```bash
 python -m proteus compile examples/minimal_inference/cohort.yaml \
@@ -44,16 +54,22 @@ python -m proteus predict --dataset examples/minimal_inference/cohort.yaml \
     --zarr-dir /tmp/proteus_example_zarr --out /tmp/proteus_example --device cpu --workers 0
 ```
 
-This writes `/tmp/proteus_example/predictions_tumor.tsv` (131 genes, one
-sample) in a few seconds. Verify it against the expected predictions:
+You should now have `/tmp/proteus_example/predictions_tumor.tsv`, with one row
+for each of the 131 genes. To confirm that the numbers are right, compare them
+with the predictions shipped alongside the example:
 
 ```bash
 python examples/minimal_inference/check_predictions.py /tmp/proteus_example/predictions_tumor.tsv
 ```
 
-which ends with `OK: 131 genes within 0.0001 of the expected predictions`.
+The check prints the largest difference in each output column and ends with
+`OK: 131 genes within 0.0001 of the expected predictions`. If it does, the
+installation works and you can move on to your own samples.
 
 ## Predict expression from your own data
+
+Your samples follow the same route as the example: run Triton, arrange its
+outputs, describe the cohort, then compile and predict.
 
 **1. Run Triton v2.1.0** ([release](https://github.com/denniepatton/Triton/releases/tag/v2.1.0))
 on each cfDNA BAM/CRAM, once per mode, with the annotations in Triton's
@@ -71,11 +87,12 @@ python3 Triton/Triton.py --sample_name SAMPLE --input sample.bam --bias sample.G
     --reference_genome genome.fa --results_dir triton/GB/results --run_mode region
 ```
 
-`--bias` is the sample's GC-bias file from Griffin. The released weights are
-tied to this Triton version and these two annotation files; outputs of another
-version or other intervals are not compatible, even where they load.
+`--bias` is the sample's GC-bias file from Griffin. Use this Triton version
+and these two annotation files exactly: the released weights were trained on
+them, and outputs from another version or other intervals will give wrong
+predictions even if they load without error.
 
-**2. Arrange the outputs** as one folder per sample under each mode:
+**2. Arrange the outputs** so that each mode has one folder per sample:
 
 ```
 /data/triton/my_cohort/
@@ -84,20 +101,19 @@ version or other intervals are not compatible, even where they load.
 └── GB/results/<sample>/<sample>_TritonFeatures.tsv
 ```
 
-**3. Describe the cohort** in a dataset YAML:
+**3. Describe the cohort** in a short YAML file that names it and points to
+the two folders:
 
 ```yaml
 # my_cohort.yaml
 name: MyCohort
 tss_dir: my_cohort/TSS/results   # relative to --input-dir
 gb_dir: my_cohort/GB/results
-labels:                          # none are needed for prediction
-  tfx: null
-  tumor_exp: null
-  background_exp: null
 ```
 
-**4. Compile, verify and predict:**
+**4. Compile, verify and predict.** `compile` converts the Triton outputs into
+one Zarr store per sample, `verify` checks those stores, and `predict` writes
+the predictions:
 
 ```bash
 python -m proteus compile my_cohort.yaml --input-dir /data/triton --zarr-dir /scratch/proteus_zarr
@@ -105,14 +121,18 @@ python -m proteus verify  my_cohort.yaml --zarr-dir /scratch/proteus_zarr
 python -m proteus predict --dataset my_cohort.yaml --zarr-dir /scratch/proteus_zarr --out results/MyCohort
 ```
 
-`compile` writes one Zarr store per sample and a `processing_manifest.json`
-listing any sample it skipped and why; check it, because `verify` only checks
-the stores that exist. Compile into a fresh `--zarr-dir` after changing a
-cohort's samples or the Triton version. `predict` uses every available CPU to
-read the stores (`--workers N` sets the number, `0` uses the main process) and
-takes `--device cpu|cuda`.
+A few practical points:
 
-From Python:
+- `compile` also writes a `processing_manifest.json` that lists any sample it
+  skipped and why. Look at it, because `verify` can only check the stores that
+  were written.
+- If you change which samples a cohort contains, or rerun Triton, compile into
+  a fresh `--zarr-dir` so that no outdated store is left behind.
+- `predict` reads the stores with every available CPU. `--workers N` sets the
+  number (`0` uses the main process only) and `--device cpu|cuda` chooses the
+  device. Neither changes the predictions.
+
+The same prediction can be run from Python:
 
 ```python
 from pathlib import Path
@@ -130,14 +150,16 @@ predict(
 )
 ```
 
-File locations, input preprocessing and the store format are detailed in
+For how the inputs are preprocessed, where Proteus looks for files by default
+and what a store contains, see
 [docs/inputs_and_stores.md](docs/inputs_and_stores.md).
 
 ## Outputs
 
-`predict` writes `predictions_tumor.tsv` and `predictions_background.tsv`, one
-row per gene and sample. Use the tumor file; the background file describes the
-non-tumor cfDNA.
+`predict` writes two tables with one row per gene and sample.
+`predictions_tumor.tsv` is the one to use: it holds the predicted tumor
+expression. `predictions_background.tsv` has the same columns for the
+non-tumor part of the cfDNA. Each row describes a predictive distribution:
 
 | Column | Meaning |
 |---|---|
@@ -147,15 +169,26 @@ non-tumor cfDNA.
 | `gamma_beta`, `normal_mean`, `normal_stdev` | parameters of the Gamma and Normal components |
 | `sample` | sample name |
 
-For an optional activity call, use the activity odds ratio
-AOR = log₂(π_normal / (1 − π_normal)): call a gene active above a bound, inactive
-below its negative, and make no call in between (the manuscript uses 3).
+For most uses, `prediction_mean` is the expression estimate and the interval
+shows how far to trust it. The mixture columns describe the full distribution:
+a gene is modelled as either silent (the point mass and the Gamma near zero) or
+expressed (the Normal).
 
-Predictions are most reliable at higher tumor fraction and sequencing depth; the
-intervals widen where a sample carries less evidence. Genes without a complete
-promoter profile or reference entry are not predicted.
+If you want a yes-or-no call of whether a gene is active, `pi_normal` gives the
+model's belief that it is. A convenient scale is the activity odds ratio,
+AOR = log₂(π_normal / (1 − π_normal)): call a gene active above a chosen bound,
+inactive below its negative, and make no call in between. The manuscript uses
+a bound of 3.
+
+Two limits to keep in mind. Predictions are most reliable for samples with a
+higher tumor fraction and sequencing depth, and the intervals widen where a
+sample carries less evidence. Genes without a complete promoter profile or
+reference entry are left out of the output.
 
 ## Model selection
+
+Proteus ships with two models, and which one to use depends only on what you
+are doing:
 
 | Intended use | Model |
 |---|---|
@@ -164,16 +197,24 @@ promoter profile or reference entry are not predicted.
 | Reproduce the published cross-validation predictions | the TDS fold model that held the sample out |
 | Evaluate a cohort that production training includes | the leave-one-cohort-out model that never saw it |
 
-Use `production_model` for new samples. Never score a model on patients it was
-trained on. The first two models are in `trained_models/`; the fold models are
-produced by `scripts/slurm/train_final.sh` ([docs/training.md](docs/training.md))
-and are passed to `--model` as a path to their weights. The manuscript's
-ablation models are listed in [docs/model.md](docs/model.md).
+For new samples, use `production_model`; it is what `predict` uses when no
+model is named. `manuscript_model` exists so that the published evaluations
+can be reproduced. Both are in `trained_models/`.
+
+The last two rows matter only if you evaluate accuracy on the cohorts the
+models were trained on. A model must never be scored on patients it has seen,
+so those cases need a model trained without them. These fold models are not
+shipped; `scripts/slurm/train_final.sh` produces them
+([docs/training.md](docs/training.md)), and `--model` accepts a path to their
+weights. The manuscript's ablation models are listed in
+[docs/model.md](docs/model.md).
 
 ## Program scores
 
-To score a gene program (a signature or pathway) on a fixed scale, for one
-sample or many and without tumor RNA (needs the `analysis` extra):
+Often the question is not about one gene but about a program: a signature or a
+pathway. Proteus includes a way to score a program from its predictions that
+gives each sample the same score whether it is scored alone or with others.
+It needs the `analysis` extra:
 
 ```python
 import pandas as pd
@@ -190,21 +231,26 @@ scores.ssgsea         # ssGSEA enrichment score
 scores.membership     # genes listed, usable and scored per program
 ```
 
-The standardized score is the mean over a program's genes of
-(x − mean) / max(sd, 0.5), with each gene's mean and s.d. read from
-[reference/TDS_patient_expression_reference.tsv](reference/TDS_patient_expression_reference.tsv)
-(tumor RNA of 50 prostate and small-cell lung cancer patients). It expresses a
-program relative to that reference population. Both scores depend on the one
-sample alone. Definitions, including the score over draws from the predictive
-distributions, are in [analysis/README.md](analysis/README.md).
+The standardized score compares each gene with a fixed reference population
+and averages over the program: the mean of (x − mean) / max(sd, 0.5), where
+each gene's mean and s.d. come from
+[reference/TDS_patient_expression_reference.tsv](reference/TDS_patient_expression_reference.tsv),
+the tumor RNA of 50 prostate and small-cell lung cancer patients. A score of 1
+therefore means the program sits about one standard deviation above that
+population. The ssGSEA score is the standard single-sample enrichment score.
+[analysis/README.md](analysis/README.md) gives the full definitions, including
+a version that carries the predictive uncertainty into the score.
 
 ## Training and fine-tuning
 
-With matched cfDNA and tumor RNA-seq you can train a model, alone or together
-with the bundled cohorts, or fine-tune the released weights. Compile the
-samples with their labels, list them in a split TSV, write an experiment YAML
-(start from [configs/experiments/production.yaml](configs/experiments/production.yaml);
-add `init_weights: trained_models/production_model.pt` to fine-tune) and run:
+If you have cfDNA samples with matched tumor RNA-seq, you can train your own
+model, either on your samples alone or together with the bundled cohorts, or
+fine-tune the released weights on them. The steps are: compile the samples
+with their expression labels, list them in a split file, and write an
+experiment YAML. The released
+[configs/experiments/production.yaml](configs/experiments/production.yaml) is
+a good starting point; adding `init_weights: trained_models/production_model.pt`
+to it fine-tunes instead of training from scratch. Then:
 
 ```bash
 pip install -e '.[train]'
@@ -212,18 +258,21 @@ python -m proteus train my_experiment.yaml --fold 1   # one cross-validation fol
 python -m proteus train-full my_experiment.yaml       # every sample; writes the weights to release
 ```
 
-Training needs an NVIDIA GPU with at least 11 GB. The experiment schema, split
-files, SLURM launchers and hyperparameter search are documented in
-[docs/training.md](docs/training.md), and the model in [docs/model.md](docs/model.md).
+Training needs an NVIDIA GPU with at least 11 GB of memory.
+[docs/training.md](docs/training.md) explains the experiment file, the split
+file, the SLURM launchers and the hyperparameter search, and
+[docs/model.md](docs/model.md) describes the model itself.
 
 ## Reproducing the manuscript
 
-**[analysis/README.md](analysis/README.md)** documents how the manuscript's
-models, benchmarks, figures and tables were produced: cohorts and held-out
-routing, model choices, comparator methods, every statistic and the commands
-that regenerate each output. In outline: compile every cohort in
+Everything behind the manuscript is documented in
+**[analysis/README.md](analysis/README.md)**: the cohorts and which samples
+were held out, how the models were chosen, the comparator methods, every
+statistic, and the commands that regenerate each figure and table.
+
+In outline, reproduction has three steps: compile every cohort in
 `configs/datasets/`, predict with `manuscript_model`
-(`scripts/slurm/predict_final.sh all`) and run
+(`scripts/slurm/predict_final.sh all`), and run
 `python analysis/run_full_analysis.py --group all`.
 
 ## The Pantheon

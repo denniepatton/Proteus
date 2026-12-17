@@ -11,8 +11,7 @@ scalars, it is encoded by parallel tumor and background VAE encoders. Each laten
 drives a mixture-density head over three components — a point mass at 0, a
 Gamma(k = 0.75) and a Normal — so every prediction is a full distribution. The
 tumor head is supervised with tumor RNA and the background head with
-healthy-donor RNA; the sample's tumor fraction is neither an input nor a
-training target.
+healthy-donor RNA.
 
 Training minimises
 
