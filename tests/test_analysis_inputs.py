@@ -71,11 +71,20 @@ def test_original_depth_patients_have_measured_depth_and_tumor_fraction():
 
 
 @pytest.mark.predictions
+def test_pluvicto_cycle_one_tumor_fraction_agrees_between_the_depth_table_and_the_labels():
+    depth_table = pd.read_csv(PROJECT_ROOT / "reference" / "WGS_depth.tsv", sep="\t")
+    depth_table = depth_table.loc[depth_table["cohort"].eq("CRPC-Pluvicto")].set_index("sample")
+    labels = pd.read_csv(PROJECT_ROOT / "labels" / "Pluvicto-Combined_TFX_Subtype.tsv", sep="\t").set_index("sample")
+    assert len(depth_table) == 120 and depth_table.index.isin(labels.index).all()
+    assert np.array_equal(depth_table["tfx"].to_numpy(), labels.loc[depth_table.index, "tfx"].to_numpy())
+    assert depth_table.loc[["FH0822_E_C1", "FH0826_E_C1"], "tfx"].tolist() == [0.8104, 0.3878]
+
+
 def test_cup_populations_come_from_the_keys(tmp_path):
     from analysis import cup_analysis
 
     _require_predictions(method_path("Proteus", "CUP"))
-    prediction, aor, _, truth, patients, markers = cup_analysis._load_inputs(tmp_path)
+    prediction, aor, truth, patients, markers = cup_analysis._load_inputs(tmp_path)
     audit = pd.read_csv(tmp_path / "patient_join_audit.tsv", sep="\t", index_col=0)
     counts = pd.read_csv(tmp_path / "population_counts.tsv", sep="\t").iloc[0]
     assert counts["in_reference"] == len(audit) and counts["predicted"] == prediction.shape[1] == len(patients)
@@ -99,7 +108,11 @@ def test_pluvicto_pairs_keep_specimen_specific_values():
     pairs = pluvicto_pair_table()
     assert len(pairs) == 14 and not pairs["in_tds_training"].any()
     paired = pairs.loc[pairs["paired"]]
+    # Eight complete pairs (16 cfDNA libraries) enter the paired model, whether or not a patient has end-stage tumor RNA.
+    assert len(paired) == 8 and paired["c1_sample"].is_unique and paired["end_stage_sample"].is_unique
     assert paired[["end_stage_tfx", "c1_tfx", "end_stage_depth", "c1_depth"]].notna().all().all()
+    # Tumor fraction is joined on the exact library name.
+    assert pairs.set_index("c1_sample").at["FH0822_E_C1", "c1_tfx"] == 0.8104
     # Cycle 1 and end-stage libraries are different specimens with their own measurements.
     assert not np.allclose(paired["end_stage_tfx"], paired["c1_tfx"])
     assert (pairs.loc[~pairs["paired"], "status"].str.startswith("not paired")).all()

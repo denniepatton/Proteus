@@ -141,6 +141,11 @@ def _bin_accuracy(benchmark: Benchmark, architecture: pd.DataFrame, settings: Ru
     summary = est.paired_cluster_bootstrap(statistic, design, settings.n_draws, settings.seed, settings.n_workers)
     summary[["metric", "measure", "bin"]] = summary["statistic"].str.split("|", expand=True)
     summary["n_genes"] = [len(rows_of_cell[(measure, label)]) for measure, label in zip(summary["measure"], summary["bin"])]
+    for bound in ("min", "max"):
+        summary[f"bin_{bound}"] = [
+            measures[measure].iloc[rows_of_cell[(measure, label)]].agg(bound)
+            for measure, label in zip(summary["measure"], summary["bin"])
+        ]
     summary.insert(0, "cohort", cohort)
     gene_bins = measures.join(pd.DataFrame(bins).add_suffix("_bin")).reset_index()
     gene_bins.insert(0, "cohort", cohort)
@@ -163,10 +168,25 @@ def run_gene_architecture(settings: RunSettings) -> List[str]:
     write_table(pd.concat(gene_bins, ignore_index=True), out_dir / "gene_bins.tsv")
     table["measure_label"] = table["measure"].map(MEASURES)
     table["metric_label"] = table["metric"].map(_METRICS)
-    row_x_order = {MEASURES[measure]: list(pd.unique(table.loc[table["measure"] == measure, "bin"])) for measure in MEASURES}
+    # Tied values may straddle bins. Show observed extrema rather than theoretical quantiles.
+    labels = {}
+    for (measure, label), group in table.groupby(["measure", "bin"], sort=False):
+        ranges = []
+        for cohort in PATIENT_BENCHMARK_COHORTS:
+            bounds = group.loc[group["cohort"].eq(cohort)].iloc[0]
+            low, high = bounds["bin_min"], bounds["bin_max"]
+            if pd.isna(low):
+                ranges.append("absent")
+                continue
+            fmt = ".0f" if measure in ("exon_count", "genomic_span_bp", "exonic_bp") else ".3g"
+            start, end = (format(value, ".0f" if value >= 1000 else fmt) for value in (low, high))
+            ranges.append(start if low == high else f"{start}\u2013{end}")
+        labels[measure, label] = "\n".join([label, *dict.fromkeys(ranges)])
+    table["bin_label"] = [labels[measure, label] for measure, label in zip(table["measure"], table["bin"])]
+    row_x_order = {MEASURES[measure]: list(pd.unique(table.loc[table["measure"] == measure, "bin_label"])) for measure in MEASURES}
     plots.interval_grid(
         table, str(out_dir / "accuracy_by_gene_architecture"), row="measure_label",
-        row_order=list(MEASURES.values()), column="metric_label", column_order=list(_METRICS.values()), x="bin", row_x_order=row_x_order,
+        row_order=list(MEASURES.values()), column="metric_label", column_order=list(_METRICS.values()), x="bin_label", row_x_order=row_x_order,
         series="cohort", series_order=list(PATIENT_BENCHMARK_COHORTS),
         title="Held-out accuracy by gene architecture (95% CI, patients resampled)",
     )

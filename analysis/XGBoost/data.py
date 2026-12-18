@@ -64,7 +64,7 @@ def feature_names(feature_set: str) -> list[str]:
 
 
 def output_dir(feature_set: str) -> Path:
-    return PROJECT_ROOT / 'results_training' / f'xgboost_{feature_set}'
+    return PROJECT_ROOT / 'results_training' / 'tuning_runs' / f'xgboost_{feature_set}'
 
 
 def load_tds(zarr_dir: Optional[str] = None) -> tuple[Experiment, list[SplitSample]]:

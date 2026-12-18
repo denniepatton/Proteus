@@ -6,7 +6,7 @@ folds of the best trial), so no held-out or validation rows influence either.
 
     python -m analysis.XGBoost.train --features scalars
 
-Writes to results_training/xgboost_<features>/: CV-fold_<k>/ out-of-fold
+Writes to results_training/tuning_runs/xgboost_<features>/: CV-fold_<k>/ out-of-fold
 prediction TSVs, cv_summary.json, model.ubj and model_config.json.
 """
 

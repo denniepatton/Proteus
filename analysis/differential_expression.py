@@ -12,8 +12,9 @@ from analysis.analysis_utils import ensure_dir, PROJECT_ROOT
 from analysis.enrichment_utils import convert_entrez_gmt as _convert_entrez_gmt, load_gmt as _load_gmt
 from analysis.plot_utils import enrichment_dot_plot, volcano_plot
 from analysis.common import maybe, require_existing_path
+from analysis.estimands import DE_ABS_LFC, DE_PADJ, GSEA_FDR
 
-__all__ = ['GSEA_HALLMARK_GMT', 'compare_limma_designs', 'fit_limma', 'load_shortlist_sets', 'precision_weights', 'run_weighted_limma_suite']
+__all__ = ['GSEA_HALLMARK_GMT', 'fit_limma', 'run_gsea', 'load_shortlist_sets', 'precision_weights', 'run_weighted_limma_suite']
 
 
 # GMT files for GSEA
@@ -25,18 +26,20 @@ _ENTREZ_SYMBOL_OVERRIDES: Dict[str, str] = {
 }
 
 
-def _run_gsea(
+def run_gsea(
     de_results: pd.DataFrame,
     out_dir: str,
     overwrite: bool,
     contrast: str = "NEPC-ARPC",
     tag: str = "",
-    extra_gene_sets: Optional[Dict[str, List[str]]] = None,
 ) -> None:
     """Run GSEA (prerank) on limma DE results using gseapy.
 
     Runs against Hallmark pathways and the CRPC shortlist gene sets
     (ARG.10, NE.10, CCP.31).  Saves results TSVs and enrichment dot plots.
+    Every gene with a finite moderated t statistic is ranked, whatever its
+    significance; a set is significant at GSEA's own FDR q-value below
+    ``GSEA_FDR``.
 
     Parameters
     ----------
@@ -45,13 +48,10 @@ def _run_gsea(
     """
     import gseapy as gp
 
-    # Build ranked gene list: gene → limma t-statistic (better ranking than logFC
+    # Ranked gene list: gene → limma moderated t statistic (better ranking than logFC
     # because it accounts for variance, recommended for GSEA prerank)
-    if "t" in de_results.columns:
-        rank_col = "t"
-    else:
-        rank_col = "logFC"
-    rank_series = de_results[rank_col].dropna()
+    rank_series = pd.to_numeric(de_results["t"], errors="coerce")
+    rank_series = rank_series[np.isfinite(rank_series)]
     rank_series = rank_series[~rank_series.index.duplicated(keep="first")]
     rank_series = rank_series.sort_values(ascending=False)
 
@@ -89,9 +89,8 @@ def _run_gsea(
            os.path.join(hallmark_out, "enrichment_dotplot_hallmark"),
            contrast_name=contrast, title="GSEA Hallmark Pathways")
 
-    sig_h = res_h_df[pd.to_numeric(res_h_df.get("FDR q-val", res_h_df.get("fdr", pd.Series())),
-                                   errors="coerce") < 0.25]
-    print(f"    Hallmark: {len(sig_h)} sets at FDR<0.25")
+    sig_h = res_h_df[pd.to_numeric(res_h_df["FDR q-val"], errors="coerce") < GSEA_FDR]
+    print(f"    Hallmark: {len(sig_h)} sets at FDR q < {GSEA_FDR:g}")
 
     # --- (2) CRPC shortlist (Entrez → Symbol) ---
     require_existing_path(_GSEA_SHORTLIST_GMT, description="shortlist GMT")
@@ -156,43 +155,6 @@ def _run_gsea(
                   f"NES={float(row.get(nes_col, float('nan'))):.3f}, "
                   f"FDR={float(row.get(fdr_col, float('nan'))):.3g}")
 
-    if extra_gene_sets:
-        filtered_extra_sets = {
-            set_name: list(dict.fromkeys(genes))
-            for set_name, genes in extra_gene_sets.items()
-            if genes
-        }
-        if filtered_extra_sets:
-            custom_out = ensure_dir(os.path.join(gsea_out, "Custom"))
-            custom_tsv = os.path.join(custom_out, f"gsea_custom_results{tag}.tsv")
-
-            if overwrite or not os.path.exists(custom_tsv):
-                res_custom = gp.prerank(
-                    rnk=rank_series,
-                    gene_sets=filtered_extra_sets,
-                    outdir=custom_out,
-                    min_size=3,
-                    max_size=500,
-                    permutation_num=1000,
-                    seed=42,
-                    no_plot=True,
-                    verbose=False,
-                )
-                res_custom_df = res_custom.res2d
-                res_custom_df.to_csv(custom_tsv, sep="\t", index=False)
-                print("    Custom-signature GSEA results saved")
-            else:
-                res_custom_df = pd.read_csv(custom_tsv, sep="\t")
-
-            maybe(
-                enrichment_dot_plot,
-                overwrite,
-                res_custom_df,
-                os.path.join(custom_out, "enrichment_dotplot_custom"),
-                contrast_name=contrast,
-                title="GSEA: custom pharmacodynamic signatures",
-            )
-
 
 def _run_limma_de(
     pred_wide: pd.DataFrame,
@@ -200,26 +162,19 @@ def _run_limma_de(
     out_dir: str,
     overwrite: bool,
     contrast: str = "NEPC-ARPC",
-    padj_thresh: float = 0.05,
-    lfc_thresh: float = 1.0,
+    padj_thresh: float = DE_PADJ,
+    lfc_thresh: float = DE_ABS_LFC,
     tag: str = "",
     weights_wide: Optional[pd.DataFrame] = None,
     apply_expression_filter: bool = True,
-    block_column: Optional[str] = None,
 ) -> Optional[pd.DataFrame]:
-    """Run weighted limma-trend DE on one matrix via rpy2.
-
-    Without ``block_column`` the design holds the contrast groups only. With
-    it, every level of that column (a patient) is a blocking term, so the
-    contrast is estimated within patients.
-    """
+    """Run a two-group limma-trend fit of one matrix via rpy2 and draw its volcano."""
     prepared = _prepare_limma_inputs(
         pred_wide,
         subtypes_df,
         contrast,
         weights_wide=weights_wide,
         apply_expression_filter=apply_expression_filter,
-        block_column=block_column,
     )
     if prepared is None:
         return None
@@ -238,7 +193,6 @@ def _run_limma_de(
         groups,
         contrast,
         weights=prepared["weights"],
-        block=prepared["blocks"],
     )
 
     contrast_tag = contrast.replace("-", "_vs_")
@@ -345,25 +299,13 @@ def run_weighted_limma_suite(
     *,
     bundle: Dict[str, Any],
     contrast: str = "NEPC-ARPC",
-    extra_gene_sets: Optional[Dict[str, List[str]]] = None,
-    block_column: Optional[str] = None,
 ) -> None:
-    """Run mean-prediction limma/GSEA across the shared weight modes.
+    """Two-group limma-trend and preranked GSEA of predicted means, unweighted and with the precision weights.
 
-    ``block_column`` names a column of ``subtypes_df`` (the patient) to block
-    on for paired designs; unpaired callers leave it unset.
-
-    All predicted-expression limma fits now use the same subtype-only design and
-    the same observation-level precision-weight contract across cohorts. The raw
-    CI90 precision proxy is computed first, then the weighted modes are either
-    normalized directly or normalized, clipped, and renormalized under each
-    requested leverage band so the output files are directly comparable across
-    datasets.
+    The design holds the two groups of ``contrast`` only. The weighted fit
+    uses (1 / PI90 width)^2 per gene and sample, scaled to mean 1.
     """
-    if block_column is None:
-        print("    limma design: subtype-only contrast; TFx is not included as a covariate")
-    else:
-        print(f"    limma design: ~ 0 + group + {block_column} (patient-blocked); TFx is not included as a covariate")
+    print("    limma design: two-group contrast; TFx is not included as a covariate")
     print("    limma empirical Bayes: trend=TRUE, robust=TRUE")
     print("    limma precision weights: the model's uncertainty surfaces")
 
@@ -378,16 +320,14 @@ def run_weighted_limma_suite(
         tag="_mean_unweighted",
         weights_wide=None,
         apply_expression_filter=True,
-        block_column=block_column,
     )
     if de_expr is not None:
-        _run_gsea(
+        run_gsea(
             de_expr,
             out_dir,
             overwrite,
             contrast=contrast,
             tag="_mean_unweighted",
-            extra_gene_sets=extra_gene_sets,
         )
 
     print("    limma weight normalization: mean-1 (unclipped)")
@@ -405,49 +345,14 @@ def run_weighted_limma_suite(
             tag=tag,
             weights_wide=unclipped_weights,
             apply_expression_filter=True,
-            block_column=block_column,
         )
         if de_expr is not None:
-            _run_gsea(
+            run_gsea(
                 de_expr,
                 out_dir,
                 overwrite,
                 contrast=contrast,
                 tag=tag,
-                extra_gene_sets=extra_gene_sets,
-            )
-
-
-def compare_limma_designs(blocked_dir: str, group_only_dir: str, *, contrast: str, padj_thresh: float = 0.05, lfc_thresh: float = 1.0) -> None:
-    """Tabulate how the patient-blocked fit differs from the group-only fit of the same samples."""
-    contrast_tag = contrast.replace("-", "_vs_")
-    summary_rows: List[Dict[str, Any]] = []
-    for tag in ("_mean_unweighted", "_mean_weighted_ci90_unclipped"):
-        paths = [os.path.join(directory, f"limma_DE_{contrast_tag}{tag}.tsv") for directory in (blocked_dir, group_only_dir)]
-        if not all(os.path.exists(path) for path in paths):
-            continue
-        blocked, group_only = (pd.read_csv(path, sep="\t", index_col=0) for path in paths)
-        columns = ["logFC", "t", "P.Value", "adj.P.Val"]
-        merged = blocked[columns].add_suffix("_patient_blocked").join(group_only[columns].add_suffix("_group_only"), how="outer")
-        merged.to_csv(os.path.join(blocked_dir, f"design_comparison{tag}.tsv"), sep="\t")
-        significant = {
-            name: (merged[f"adj.P.Val_{name}"] < padj_thresh) & (merged[f"logFC_{name}"].abs() > lfc_thresh)
-            for name in ("patient_blocked", "group_only")
-        }
-        summary_rows.append({
-            "weights": tag.lstrip("_"), "n_genes": int(len(merged)),
-            "n_significant_patient_blocked": int(significant["patient_blocked"].sum()),
-            "n_significant_group_only": int(significant["group_only"].sum()),
-            "n_significant_both": int((significant["patient_blocked"] & significant["group_only"]).sum()),
-            "max_abs_logFC_difference": float((merged["logFC_patient_blocked"] - merged["logFC_group_only"]).abs().max()),
-            "spearman_t_statistics": float(merged["t_patient_blocked"].corr(merged["t_group_only"], method="spearman")),
-        })
-    if summary_rows:
-        pd.DataFrame(summary_rows).to_csv(os.path.join(blocked_dir, "design_comparison_summary.tsv"), sep="\t", index=False)
-        for row in summary_rows:
-            print(
-                f"    limma design comparison ({row['weights']}): {row['n_significant_patient_blocked']} significant patient-blocked, "
-                f"{row['n_significant_group_only']} group-only, {row['n_significant_both']} in both"
             )
 
 

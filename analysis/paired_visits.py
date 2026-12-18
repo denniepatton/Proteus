@@ -24,10 +24,10 @@ from analysis.analysis_utils import benjamini_hochberg
 from analysis.cohorts import TDS_FOLDS, load_tds_split
 from analysis.common import warn_missing_input, write_table
 from analysis.comparators import load_oof_fields, tds_fold_prediction_path
-from analysis.differential_expression import fit_limma
+from analysis.differential_expression import fit_limma, run_gsea
 
 __all__ = [
-    "TREAT_LFC", "RELIABLE_GENE_FRACTION", "VARIANT_PADJ", "VARIANT_LFC", "heldout_gene_reliability", "weighted_benjamini_hochberg",
+    "TREAT_LFC", "RELIABLE_GENE_FRACTION", "PRIMARY_VARIANT", "heldout_gene_reliability", "weighted_benjamini_hochberg",
     "sign_flip_test", "run_paired_variants",
 ]
 
@@ -37,10 +37,11 @@ __all__ = [
 TREAT_LFC = float(np.log2(1.2))
 # Share of the tested genes, by held-out accuracy, kept by the gene filter.
 RELIABLE_GENE_FRACTION = 0.25
-# Cut-offs drawn on the volcanoes of the variants; the summary table counts several.
-VARIANT_PADJ = 0.10
-VARIANT_LFC = 0.5
-_SUMMARY_CUTS = ((0.05, 1.0), (0.05, 0.5), (0.05, 0.0), (0.10, 0.5), (0.10, 0.0))
+# The volcanoes draw the manuscript thresholds (estimands.DE_PADJ, DE_ABS_LFC); the summary table also
+# counts genes at looser cuts, which is how the sensitivity of each variant is read.
+_SUMMARY_CUTS = ((est.DE_PADJ, est.DE_ABS_LFC), (0.05, 0.5), (0.05, 0.0), (0.10, 0.5), (0.10, 0.0))
+# The manuscript's fit: patient-blocked and adjusted for every covariate. Its preranked GSEA is the one that is run.
+PRIMARY_VARIANT = "adjusted_tfx_depth"
 # Genes called at this nominal level are counted by the global test.
 _GLOBAL_ALPHA = 0.01
 _MAX_SIGN_FLIPS = 4096
@@ -160,6 +161,8 @@ def run_paired_variants(
     contrast_tag = contrast.replace("-", "_vs_")
     first, second = contrast.split("-")
     design = sample_table[["subtype", block_column, *covariates]]
+    # The samples that enter every fit, with their patient, visit, tumor fraction and depth.
+    sample_table.rename_axis("sample").reset_index().to_csv(out / "paired_sample_metadata.tsv", sep="\t", index=False)
 
     def fit(**options) -> Optional[pd.DataFrame]:
         return fit_limma(expression, design, contrast, weights_wide=weights, block_column=block_column, **options)
@@ -201,6 +204,11 @@ def run_paired_variants(
         if adjusted is None:
             continue
         label = "adjusted_" + "_".join(names)
+        # An intercept, the visit, one term per patient beyond the first and the covariates: with
+        # complete pairs the residual degrees of freedom are (pairs - 1) - covariates.
+        n_columns = n_pairs + 1 + len(names)
+        if not ((adjusted["design_rank"] == n_columns).all() and (adjusted["df_residual"] == 2 * n_pairs - n_columns).all()):
+            raise ValueError(f"{label}: the fitted design does not have rank {n_columns} with {2 * n_pairs - n_columns} residual degrees of freedom.")
         variants[label] = (f"{first} - {second} at no within-patient difference in {', '.join(names)}", adjusted)
         shared = adjusted.index.intersection(standard.index)
         for name in names:
@@ -217,7 +225,16 @@ def run_paired_variants(
 
     for label, (_, table) in variants.items():
         table.to_csv(out / f"limma_DE_{contrast_tag}_{label}.tsv", sep="\t")
-        plots.volcano_plot(table, str(out / f"volcano_{contrast_tag}_{label}"), padj_thresh=VARIANT_PADJ, lfc_thresh=VARIANT_LFC, contrast_name=contrast)
+        plots.volcano_plot(table, str(out / f"volcano_{contrast_tag}_{label}"), contrast_name=contrast)
+    if PRIMARY_VARIANT in variants:
+        primary = variants[PRIMARY_VARIANT][1]
+        print(
+            f"    paired variants: primary fit {PRIMARY_VARIANT}: {n_pairs} patients, {2 * n_pairs} samples, "
+            f"{int(primary['df_residual'].iloc[0])} residual degrees of freedom, {len(primary)} genes"
+        )
+        run_gsea(primary, str(out), overwrite=True, contrast=contrast, tag=f"_{PRIMARY_VARIANT}")
+    else:
+        print(f"    [skip] paired variants: no {PRIMARY_VARIANT} fit, so no preranked GSEA")
     summary = pd.DataFrame([_summary_row(label, description, table) for label, (description, table) in variants.items()])
     write_table(summary, out / "variant_summary.tsv")
 

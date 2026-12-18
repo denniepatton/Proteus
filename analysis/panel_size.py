@@ -1,8 +1,8 @@
 """How much pooling genes into a program score improves expression recovery (Benchmarking_Patient/PanelSize).
 
-A program score is the mean reference-standardised expression of a panel of
-its genes (``program_scores``: mean and s.d. of each gene in the tumor RNA of
-the TDS patients, s.d. held at the variance floor). Panels of 1 to 100 genes
+A panel score is the mean reference-standardised expression of a panel of a
+program's genes (mean and s.d. of each gene in the tumor RNA of the TDS
+patients, the s.d. held at ``REFERENCE_SD_FLOOR``). Panels of 1 to 100 genes
 and the full program are scored for the CRPC-WCDT and BLCA-RA patients at
 30x, at their native tumor fraction and diluted to 10%, 5% and 3%, on the
 patients present in all four conditions. The target is always the measured
@@ -41,10 +41,9 @@ from analysis.comparators import Benchmark, load_benchmark, load_oof_fields, met
 from analysis.analysis_utils import load_truth
 from analysis.differential_expression import GSEA_HALLMARK_GMT
 from analysis.enrichment_utils import load_gmt
-from analysis.program_scores import VARIANCE_FLOOR, patient_reference
 
 __all__ = [
-    "PANEL_SIZES", "N_GENE_ORDERS", "N_BOOTSTRAP", "MIN_PROGRAM_GENES", "PANEL_SERIES", "nested_gene_orders", "panel_scores",
+    "PANEL_SIZES", "REFERENCE_SD_FLOOR", "N_GENE_ORDERS", "N_BOOTSTRAP", "MIN_PROGRAM_GENES", "PANEL_SERIES", "nested_gene_orders", "panel_scores",
     "centred_correlations", "program_coherence", "development_gene_order", "run_panel_size",
 ]
 
@@ -56,6 +55,9 @@ PANEL_DEPTH = 30.0
 FULL_PANEL = "full"
 PANEL_SERIES = ("Measured RNA, random genes", "Proteus, random genes", "Proteus, OOF-ranked genes")
 _RANDOM, _RANKED = "random", "ranked"
+# Floor on the reference s.d. (log2 units): a gene that hardly varies in the reference patients would
+# otherwise dominate a panel mean through noise.
+REFERENCE_SD_FLOOR = 0.5
 
 
 def nested_gene_orders(n_genes: int, n_orders: int = N_GENE_ORDERS, seed: int = est.BOOTSTRAP_SEED) -> np.ndarray:
@@ -116,10 +118,15 @@ def _bootstrap_weights(strata: np.ndarray, n_draws: int, seed: int) -> np.ndarra
     return weights
 
 
-def _standardise(values: np.ndarray, genes: Sequence[str]) -> np.ndarray:
-    reference = patient_reference().loc[list(genes)]
+def _patient_reference(development_truth: pd.DataFrame) -> pd.DataFrame:
+    """Mean and s.d. of every gene in the tumor RNA of the TDS patients, the scale of the panel scores."""
+    return pd.DataFrame({"mean": development_truth.mean(axis=1), "sd": development_truth.std(axis=1, ddof=1)})
+
+
+def _standardise(values: np.ndarray, genes: Sequence[str], reference: pd.DataFrame) -> np.ndarray:
+    reference = reference.loc[list(genes)]
     centre = reference["mean"].to_numpy(dtype=np.float64)[:, None]
-    scale = np.maximum(reference["sd"].to_numpy(dtype=np.float64), VARIANCE_FLOOR)[:, None]
+    scale = np.maximum(reference["sd"].to_numpy(dtype=np.float64), REFERENCE_SD_FLOOR)[:, None]
     return (values - centre) / scale
 
 
@@ -271,7 +278,7 @@ def run_panel_size(settings: RunSettings) -> List[str]:
 
     development_truth, development_prediction, development_strata = _development_tables()
     development_weights = _bootstrap_weights(development_strata, N_BOOTSTRAP, settings.seed)
-    reference = patient_reference()
+    reference = _patient_reference(development_truth)
     # A gene is eligible when every table that scores it is complete: the reference, the development
     # RNA and held-out-fold predictions, and the RNA and predictions of every evaluated library.
     eligible = loaded.genes.intersection(reference.index[np.isfinite(reference["sd"])])
@@ -291,12 +298,12 @@ def run_panel_size(settings: RunSettings) -> List[str]:
         if not row["scored"]:
             coherence_rows.append(row)
             continue
-        truth_z = _standardise(development_truth.loc[members].to_numpy(dtype=np.float64), members)
+        truth_z = _standardise(development_truth.loc[members].to_numpy(dtype=np.float64), members, reference)
         coherence = program_coherence(truth_z, development_strata, development_weights)
         low, high = np.nanpercentile(coherence[1:], [2.5, 97.5])
         coherence_rows.append({**row, "coherence": coherence[0], "coherence_ci_low": low, "coherence_ci_high": high, "coherent": bool(low > 0)})
         ranked, ranking = development_gene_order(
-            _standardise(development_prediction.loc[members].to_numpy(dtype=np.float64), members), truth_z, development_strata,
+            _standardise(development_prediction.loc[members].to_numpy(dtype=np.float64), members, reference), truth_z, development_strata,
         )
         ranking_rows += [
             {"program": program, "rank": position + 1, "gene": members[gene], "development_correlation": ranking[gene]}
@@ -309,7 +316,7 @@ def run_panel_size(settings: RunSettings) -> List[str]:
         for condition, cell in cells.items():
             rows = cell.gene_rows(members)
             values, squared = _program_condition(
-                _standardise(cell.truth[rows], cell.genes[rows]), _standardise(cell.scores[REFERENCE][rows], cell.genes[rows]),
+                _standardise(cell.truth[rows], cell.genes[rows], reference), _standardise(cell.scores[REFERENCE][rows], cell.genes[rows], reference),
                 replicates[condition], unit_strata, weights, orders, pd.Index(cell.genes[rows]).get_indexer([members[gene] for gene in ranked]), sizes,
             )
             # Programs are aligned on the common panel labels; a size a program does not have stays empty.

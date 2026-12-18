@@ -27,10 +27,10 @@ from analysis.cohorts import ELIGIBILITY, PATIENT_BENCHMARK_COHORTS, PHA_METRICS
 from analysis.common import RunSettings, call_gene_sets, split_statistic, warn_missing_input, write_table
 from analysis.differential_expression import GSEA_HALLMARK_GMT
 from analysis.comparators import (
-    BASELINES, METHODS, Benchmark, activity_cuts, common_finite, coverage_table, load_benchmark, method_paths, method_registry_table,
+    BASELINES, CUT_COLUMNS, DEVELOPMENT_PREDICTIONS, METHODS, Benchmark, activity_cut, common_finite, coverage_table, load_benchmark, method_paths, method_registry_table,
     tds_fold_prediction_path, training_expression_baseline,
 )
-from analysis.pipeline_config import BENCHMARK_COMPLETE_MODELS, BENCHMARK_SUBSET_MODELS, benchmark_model_views
+from analysis.pipeline_config import BENCHMARK_COMPLETE_MODELS, benchmark_model_views
 
 __all__ = [
     "REFERENCE", "TARGET_GENES", "score_cell", "add_baselines",
@@ -43,9 +43,7 @@ _PROTEUS_ABLATIONS = ("Proteus_NoSeq", "Proteus_OnlySeq", "Proteus_ScalarsOnly",
 ABLATION_METHODS = tuple(model for model in BENCHMARK_COMPLETE_MODELS if model == REFERENCE or model in _PROTEUS_ABLATIONS)
 # Every registered comparator; the ablations of Proteus are compared in their own section.
 COMPARED_METHODS = tuple(model for model in BENCHMARK_COMPLETE_MODELS if model not in BASELINES and model not in _PROTEUS_ABLATIONS)
-# The shortlist of the SUBSET panels, followed in each cohort across the admixture conditions.
-SHORTLIST_METHODS = tuple(model for model in BENCHMARK_SUBSET_MODELS if model not in BASELINES)
-# Every registered method, scored on the pooled patients of each admixture condition.
+# Every registered method, scored per cohort and on the pooled patients of each admixture condition.
 ALL_METHODS = tuple(model for model in BENCHMARK_COMPLETE_MODELS if model not in BASELINES)
 # CRPC-WCDT and BLCA-RA patients scored as one cohort; the comparators have no CUP predictions.
 POOLED_PATIENTS = " + ".join(PATIENT_BENCHMARK_COHORTS)
@@ -114,7 +112,7 @@ def score_cell(
     context: Mapping[str, object],
     gene_sets: Optional[Mapping[str, Sequence[str]]] = None,
     reference: str = REFERENCE,
-    cuts: Optional[Mapping[str, float]] = None,
+    evaluation_cuts: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Estimates with paired intervals, and activity-call counts, for the samples of one condition.
 
@@ -122,9 +120,11 @@ def score_cell(
     set, method and, for paired differences, comparator (reference minus
     comparator). ``universe`` is ``shared`` for rows on the observations
     common to all methods and ``own`` for the unpaired point estimate of a
-    method on all of its own finite observations. ``cuts`` gives the score at
-    or above which a method calls a gene active (``comparators.activity_cuts``);
-    without it only outputs on the RNA scale are called, at the RNA threshold.
+    method on all of its own finite observations. TDS-trained methods are
+    called active at their development cut (``comparators.activity_cut``);
+    with ``evaluation_cuts`` the other methods are called at the cut that
+    maximises Youden's J on the cell's own observations of each gene set,
+    and without it they make no calls. ``calls`` records the cut of each row.
     """
     # A method without a single prediction for this condition is absent from it; requiring its
     # (empty) observations of the other methods would leave nothing to score.
@@ -160,17 +160,12 @@ def score_cell(
         numerators["pi90_coverage_pooled|Proteus"] = _unit_sums(coverage["n_covered"], design)
         denominators["pi90_coverage_pooled|Proteus"] = _unit_sums(coverage["n_pairs"], design)
 
-    # Activity calls, each method at its own cut.
-    if cuts is None:
-        cuts = {method: est.ACTIVITY_THRESHOLD for method in present if _rna_scale(method)}
-    call_sources: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-    for method in present:
-        if method in cuts:
-            call_sources[method] = (*est.threshold_calls(scores[method], cuts[method]), shared)
+    gated_retained: Optional[np.ndarray] = None
+    aor = np.full(truth.shape, np.nan)
     if "pi_normal" in cell.proteus and reference in present:
         aor = _mdn_activity_odds_ratio(None, None, cell.proteus["pi_normal"])
         gated_active, gated_inactive = est.aor_calls(aor)
-        call_sources[_GATED] = (gated_active, gated_inactive, shared & np.isfinite(aor))
+        gated_retained = gated_active | gated_inactive
         # Abstention over all genes is, like interval coverage, a property of Proteus on every pair it predicts.
         scored = np.isfinite(aor)
         numerators[f"abstention_rate|{_GATED}"] = _unit_sums((scored & ~gated_active & ~gated_inactive).sum(axis=0), design)
@@ -184,9 +179,25 @@ def score_cell(
         blocks[set_name] = {
             "finite": shared[rows], "labels": truth_active[rows], "scores": {method: scores[method][rows] for method in present},
         }
+        # Each method is called at its activity cut; the gated Proteus calls are those calls with |AOR| within the bound withheld.
+        call_sources: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        call_cuts: Dict[str, Dict[str, object]] = {}
+        for method in present:
+            if method not in DEVELOPMENT_PREDICTIONS and not evaluation_cuts:
+                continue
+            cut = activity_cut(method, truth_active[rows][shared[rows]], scores[method][rows][shared[rows]], str(context.get("cohort", "")), set_name, settings.cache_dir)
+            if cut is None:
+                continue
+            call_cuts[method] = cut
+            call_sources[method] = (*est.threshold_calls(scores[method][rows], float(cut["threshold"])), shared[rows])
+            if method == reference and gated_retained is not None:
+                active, inactive, _ = call_sources[method]
+                call_sources[_GATED] = (active & gated_retained[rows], inactive & gated_retained[rows], shared[rows] & np.isfinite(aor[rows]))
+                call_cuts[_GATED] = cut
         for label, (active, inactive, evaluable) in call_sources.items():
-            active, inactive, evaluable, labels = active[rows], inactive[rows], evaluable[rows], truth_active[rows]
-            call_rows.append({**context, "gene_set": set_name, "method": label, **est.call_metrics(labels, active, inactive, evaluable)})
+            labels = truth_active[rows]
+            cut_fields = {name: call_cuts[label][name] for name in CUT_COLUMNS if name not in ("method", "cohort", "gene_set")}
+            call_rows.append({**context, "gene_set": set_name, "method": label, **cut_fields, **est.call_metrics(labels, active, inactive, evaluable)})
             counts = {
                 "tp": active & labels & evaluable, "fp": active & ~labels & evaluable,
                 "tn": inactive & ~labels & evaluable, "fn": inactive & labels & evaluable, "evaluable": evaluable,
@@ -395,17 +406,22 @@ def run_patient_estimates(settings: RunSettings) -> List[str]:
     out_dir = settings.section_dir("Benchmarking_Patient/COMPLETE")
     gene_sets = call_gene_sets()
     methods = [*COMPARED_METHODS, *BASELINES]
-    cut_table = activity_cuts(methods, settings.cache_dir)
-    write_table(cut_table, out_dir / "activity_cuts.tsv")
-    cuts = dict(zip(cut_table["method"], cut_table["cut"]))
     cohorts, notes = _original_depth_cohorts(PATIENT_BENCHMARK_COHORTS, COMPARED_METHODS, settings, with_proteus_fields=True)
-    estimates = []
+    estimates, calls = [], []
     for cohort, cell in cohorts.items():
         add_baselines(cell)
         context = {"dataset": cohort, "cohort": cohort, "protocol": "original", "target_depth": "original", "target_tfx": "native"}
-        estimates.append(score_cell(cell, methods, settings, context, gene_sets, cuts=cuts)[0])
+        cell_estimates, cell_calls = score_cell(cell, methods, settings, context, gene_sets, evaluation_cuts=True)
+        estimates.append(cell_estimates)
+        calls.append(cell_calls)
     if not estimates:
         return notes
+    # One row per cut that was applied: the development cuts once, the evaluation-derived ones per cohort and gene set.
+    used = pd.concat(calls, ignore_index=True)
+    used = used.loc[~used["method"].eq(_GATED)]
+    development = ~used["evaluation_labels_used"].astype(bool)
+    used.loc[development, ["cohort", "gene_set"]] = "all"
+    write_table(used[CUT_COLUMNS].drop_duplicates().sort_values(["evaluation_labels_used", "method", "cohort", "gene_set"]), out_dir / "activity_cuts.tsv")
     table = pd.concat(estimates, ignore_index=True)
     write_table(table, out_dir / "estimates.tsv")
     shown = list(PATIENT_BENCHMARK_COHORTS)
@@ -504,8 +520,8 @@ def run_depth_tfx(settings: RunSettings) -> List[str]:
 
     Only admixtures enter: their depth and tumor fraction are set by
     construction, where a library at its native tumor fraction or original
-    depth has neither fixed. Each cohort is scored with the shortlist, and
-    the patients of both cohorts pooled with every registered method. A
+    depth has neither fixed. Each cohort and the pooled patients are scored
+    with every available method, so both views use the same observations. A
     condition without predictions is absent and never estimated from its
     neighbours.
     """
@@ -521,27 +537,27 @@ def run_depth_tfx(settings: RunSettings) -> List[str]:
     write_table(benchmark.samples.reset_index(), out_dir / "condition_manifest.tsv")
     write_table(coverage_table(benchmark), out_dir / "method_coverage.tsv")
 
-    cells: List[Tuple[Dict[str, object], Benchmark, List[str]]] = []
-    populations = [(cohort, benchmark.samples["cohort"].eq(cohort).to_numpy(), SHORTLIST_METHODS) for cohort in PATIENT_BENCHMARK_COHORTS]
-    populations.append((POOLED_PATIENTS, np.ones(len(benchmark.samples), dtype=bool), ALL_METHODS))
-    for cohort, in_population, methods in populations:
+    cells: List[Tuple[Dict[str, object], Benchmark]] = []
+    populations = [(cohort, benchmark.samples["cohort"].eq(cohort).to_numpy()) for cohort in PATIENT_BENCHMARK_COHORTS]
+    populations.append((POOLED_PATIENTS, np.ones(len(benchmark.samples), dtype=bool)))
+    for cohort, in_population in populations:
         population = benchmark.subset(in_population)
         for (depth, tfx), positions in population.samples.groupby(["target_depth", "target_tfx"]).indices.items():
             mask = np.zeros(len(population.samples), dtype=bool)
             mask[positions] = True
             context = {"dataset": "PHA", "cohort": cohort, "protocol": "PHA", "target_depth": float(depth), "target_tfx": float(tfx)}
-            cells.append((context, population.subset(mask), [*methods, *BASELINES]))
+            cells.append((context, population.subset(mask)))
 
     # Parents present in every admixture cell of their cohort: comparisons across cells on this
     # subset cannot be confounded by a patient who could not be diluted to every target. The
     # pooled population is scored once, on all feasible parents.
     matched: Dict[str, set] = {}
-    for context, cell, _ in cells:
+    for context, cell in cells:
         units = set(cell.samples["unit"])
         matched[str(context["cohort"])] = matched.get(str(context["cohort"]), units) & units
 
     estimates, targets = [], []
-    for context, cell, methods in cells:
+    for context, cell in cells:
         in_matched = cell.samples["unit"].isin(matched[str(context["cohort"])]).to_numpy()
         if in_matched.all():
             subsets = [("all feasible parents (= matched)", cell)]
@@ -552,7 +568,7 @@ def run_depth_tfx(settings: RunSettings) -> List[str]:
         for parent_set, subset in subsets:
             labelled = {**context, "parent_set": parent_set}
             add_baselines(subset)
-            estimates.append(score_cell(subset, methods, settings, labelled)[0])
+            estimates.append(score_cell(subset, BENCHMARK_COMPLETE_MODELS, settings, labelled)[0])
             targets.append(_target_gene_rows(subset, settings, labelled))
             print(f"  scored {labelled}")
 
@@ -567,28 +583,40 @@ def run_depth_tfx(settings: RunSettings) -> List[str]:
         table["universe"].eq("shared") & table["comparator"].eq("") & ~table["parent_set"].eq("matched parents")
         & table["replicate"].isin(_SUMMARY_REPLICATES) & table["gene_set"].eq("all genes")
     ]
+    pooled = primary.loc[primary["cohort"].eq(POOLED_PATIENTS)]
     for metric, method, stem, ylabel, reference in (
         ("gvw_rho", REFERENCE, "gvw_rho", "Proteus \u03c1GVW (95% CI, patients resampled)", None),
         ("sample_rho", REFERENCE, "sample_rho", "Proteus mean sample \u03c1 (95% CI)", None),
         ("mae", REFERENCE, "MAE", "Proteus mean absolute error, log2(CPM+1)", None),
+        ("rmse", REFERENCE, "RMSE", "Proteus RMSE, log2(CPM+1)", None),
         ("pi90_coverage_equal_patient", REFERENCE, "PI90_coverage", "Observed coverage of PI90 (equal-patient mean)", 0.90),
         ("pi90_median_width", REFERENCE, "PI90_width", "Median PI90 width, log2(CPM+1)", None),
         ("abstention_rate", _GATED, "abstention_rate", f"Abstention rate of activity calls (|AOR| \u2264 {est.aor_bound():g})", None),
     ):
-        _plot_grid(primary.loc[primary["metric"].eq(metric) & primary["method"].eq(method)], out_dir / f"{stem}_by_depth_and_TFx", ylabel, reference)
+        rows = pooled.loc[pooled["metric"].eq(metric) & pooled["method"].eq(method)]
+        if not rows.empty:
+            depths = _depth_labels(rows)
+            plots.interval_points(
+                rows, str(out_dir / f"{stem}_by_depth_and_TFx"), x="tfx_label", series="depth_label",
+                x_order=_TFX_LABELS, series_order=depths, ylabel=ylabel, reference=reference,
+                colors=dict(zip(depths, ("#084594", "#3182BD", "#80B9DC"))),
+                xlabel="Target tumor fraction of patient\u2013healthy admixtures", title=POOLED_PATIENTS,
+            )
 
     by_cohort = primary.loc[primary["cohort"].isin(PATIENT_BENCHMARK_COHORTS)].rename(columns={"method": "model"})
-    for metric, stem, ylabel, reference in (
-        ("gvw_rho", "gvw_rho", "\u03c1GVW (95% CI, patients resampled)", 0.0),
-        ("mae", "MAE", "Mean absolute error, log2(CPM+1) (95% CI)", None),
-    ):
-        rows = by_cohort.loc[by_cohort["metric"].eq(metric)]
-        if not rows.empty:
+    titles = dict(_LINE_METRIC_TITLES)
+    for view_name, view_models in benchmark_model_views().items():
+        view = by_cohort.loc[by_cohort["model"].isin(view_models)]
+        for metric, column in _LINE_METRICS.items():
+            rows = view.loc[view["metric"].eq(metric)]
+            if rows.empty:
+                continue
+            stem = metric.upper() if metric in ("mae", "rmse") else metric
             plots.benchmark_condition_panels(
-                rows, str(out_dir / f"model_comparison_{stem}"), facet="depth_label", facet_order=_depth_labels(rows),
-                model_order=[model for model in [*SHORTLIST_METHODS, *BASELINES] if model in set(rows["model"])],
+                rows, str(out_dir / f"model_comparison_{stem}_{view_name}"), facet="depth_label", facet_order=_depth_labels(view),
+                model_order=[model for model in view_models if model in set(rows["model"])],
                 cohort_order=list(PATIENT_BENCHMARK_COHORTS), size_by="tfx_label", size_order=list(reversed(_TFX_LABELS)), size_title="Tumor fraction",
-                ylabel=ylabel, reference=reference,
+                ylabel=f"{titles[column]}\n(95% CI)", reference=0.0 if metric == "gvw_rho" else None,
             )
 
     # Every model against tumor fraction at one depth, the patients of both cohorts as one cohort.

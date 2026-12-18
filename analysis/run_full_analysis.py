@@ -22,7 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from analysis.audit import audit_inputs, run_audit  # noqa: E402
 from analysis.benchmarking import run_benchmarking, run_benchmarking_panft  # noqa: E402
 from analysis.common import (  # noqa: E402
-    DEFAULT_MONTE_CARLO_DRAWS,
     MISSING_INPUTS,
     SUBSTITUTED_INPUTS,
     preflight_minimum_tfx_filters,
@@ -135,10 +134,6 @@ def main() -> None:
         "--n_workers", type=int, default=None,
         help="Worker processes to use (default: the CPUs granted to this job).",
     )
-    parser.add_argument(
-        "--montecarlo_draws", type=int, default=DEFAULT_MONTE_CARLO_DRAWS,
-        help=f"Monte Carlo expression draws for 90%% score intervals (default: {DEFAULT_MONTE_CARLO_DRAWS}).",
-    )
 
     args = parser.parse_args()
 
@@ -149,8 +144,6 @@ def main() -> None:
     available_cpus = available_workers()
     if args.minimum_tfx < 0.0 or args.minimum_tfx > 1.0:
         parser.error("--minimum_tfx must be between 0.0 and 1.0")
-    if args.montecarlo_draws < 1:
-        parser.error("--montecarlo_draws must be >= 1")
     if args.bootstrap_draws < 1:
         parser.error("--bootstrap_draws must be >= 1")
     if not math.isfinite(args.aor_threshold):

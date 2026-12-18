@@ -19,16 +19,17 @@ import pandas as pd
 
 from analysis.analysis_utils import load_holdout_predictions_epicseq, load_truth, read_long_matrices
 from analysis.cohorts import (
-    HELD_OUT_PATIENT_COHORTS, PDX_TRAINING_COHORTS, PROJECT_ROOT, TDS_CV_DIR, TDS_FOLDS, canonical_sample_id, condition_table, training_units,
+    HELD_OUT_PATIENT_COHORTS, PATIENT_TRAINING_COHORTS, PDX_TRAINING_COHORTS, PROJECT_ROOT, TDS_CV_DIR, TDS_FOLDS, XGBOOST_TRAINING_ROOT,
+    canonical_sample_id, condition_table, load_tds_split, reserved_crpc_ra_patients, training_units,
 )
-from analysis.common import warn_substituted_input
+from analysis.common import warn_missing_input, warn_substituted_input
 from analysis.estimands import ACTIVITY_THRESHOLD, youden_cut
 
 __all__ = [
     "Method", "METHODS", "BASELINES", "EPIC_SCORE_COLUMNS", "DATASETS", "PROTEUS_FIELDS", "Benchmark",
     "method_paths", "method_path", "load_method_matrix", "load_proteus_fields", "tds_fold_prediction_path", "load_oof_fields",
     "load_benchmark", "common_finite", "coverage_table", "method_registry_table",
-    "training_expression_baseline", "activity_cuts",
+    "training_expression_baseline", "DEVELOPMENT_PREDICTIONS", "CUT_COLUMNS", "development_cuts", "activity_cut",
 ]
 
 HOLDOUT_ROOT = PROJECT_ROOT / "results_holdout"
@@ -120,13 +121,13 @@ METHODS: Dict[str, Method] = {method.name: method for method in (
     ),
     Method(
         "XGBoost", "XGBoost (regional)", "long", "prediction", True, "XGBoost_scalars", _TRITON_SCALARS,
-        "none: region-level scalars only", _MANE, "retrained on the TDS split (results_training/xgboost_scalars)",
+        "none: region-level scalars only", _MANE, "retrained on the TDS split (results_training/tuning_runs/xgboost_scalars)",
     ),
     Method(
         "XGBoost_Full", "XGBoost (regional + pooled spatial)", "long", "prediction", True, "XGBoost_full",
         f"{_TRITON_SCALARS}; promoter tracks averaged in 50-bp bins, per-bin base composition, 3-mer frequencies (611 features)",
         "fixed 50-bp spatial bins and window-level k-mer counts", _MANE,
-        "retrained on the TDS split (results_training/xgboost_full)",
+        "retrained on the TDS split (results_training/tuning_runs/xgboost_full)",
     ),
     Method(
         "kNN_cfDNA", "cfDNA nearest neighbours", "long", "prediction", True, "kNN_cfDNA",
@@ -423,39 +424,110 @@ def training_expression_baseline() -> pd.DataFrame:
 
 
 
-@lru_cache(maxsize=None)
-def _phs_youden_cut(method: str, cache_dir: Optional[Path]) -> Optional[Tuple[float, float, int]]:
-    """(cut, Youden's J, gene-sample pairs) of ``method`` against RNA activity over PHS, or None without PHS predictions."""
-    if method in BASELINES:
-        # A baseline has no prediction file: it is scored on the PHS samples and genes of the reference model.
-        benchmark = load_benchmark("PHS", ["Proteus"], cache_dir)
-        benchmark.scores[method] = np.repeat(
-            training_expression_baseline()["mean"].reindex(benchmark.genes).to_numpy(dtype=np.float64)[:, None], benchmark.truth.shape[1], axis=1,
+# Methods trained on the TDS split, with the directory of their held-out-fold predictions and the prediction
+# column. Their activity cut is calibrated on the TDS development patients; every other method has no
+# development predictions and is cut on the evaluation observations themselves.
+DEVELOPMENT_PREDICTIONS: Dict[str, Tuple[Path, str]] = {
+    "Proteus": (TDS_CV_DIR, "prediction_mean"),
+    **{
+        method: (PROJECT_ROOT / "results_training" / f"proteus_{experiment}-model", "prediction_mean")
+        for method, experiment in (
+            ("Proteus_ScalarsOnly", "tds-scalars-only"), ("Proteus_NoSeq", "tds-no-seq"), ("Proteus_SignalsOnly", "tds-signals-only"),
+            ("Proteus_SignalsTSS", "tds-signals-tss"), ("Proteus_OnlySeq", "tds-only-seq"), ("Proteus_Point", "tds-point"),
         )
-    elif any(path.exists() for path in method_paths(method, "PHS")):
-        benchmark = load_benchmark("PHS", [method], cache_dir)
-    else:
-        return None
-    paired = np.isfinite(benchmark.truth) & np.isfinite(benchmark.scores[method])
-    if not paired.any():
-        return None
-    cut, youden = youden_cut(benchmark.truth[paired] >= ACTIVITY_THRESHOLD, benchmark.scores[method][paired])
-    return cut, youden, int(paired.sum())
+    },
+    "XGBoost": (XGBOOST_TRAINING_ROOT / "xgboost_scalars", "prediction"),
+    "XGBoost_Full": (XGBOOST_TRAINING_ROOT / "xgboost_full", "prediction"),
+}
+DEVELOPMENT_SOURCE = "TDS development patients (CRPC-RA, SCLC), held-out-fold predictions"
+EVALUATION_SOURCE = "evaluation cohort and gene set"
+CUT_COLUMNS = ["method", "calibration_source", "cohort", "gene_set", "threshold", "youden_j", "n_observations", "evaluation_labels_used"]
 
 
-def activity_cuts(methods: Sequence[str], cache_dir: Optional[Path] = None) -> pd.DataFrame:
-    """The score at or above which each method calls a gene active when methods are compared.
+def _development_fold_paths(method: str) -> List[Path]:
+    directory, _ = DEVELOPMENT_PREDICTIONS[method]
+    return [directory / f"CV-fold_{fold}" / f"validation-fold_{fold}_predictions_tumor.tsv" for fold in TDS_FOLDS]
 
-    Every method, whatever the scale of its output, is cut the same way: at
-    the score that maximises Youden's J against RNA activity over every
-    gene-sample pair of PHS, the xenograft benchmark. The cut is applied
-    unchanged to patient samples, so no patient label sets it and no method
-    is favoured by having an output on the RNA scale. A method without PHS
-    predictions has no cut and makes no calls.
+
+@lru_cache(maxsize=None)
+def development_cuts(cache_dir: Optional[Path] = None) -> pd.DataFrame:
+    """One transcriptome-wide activity cut per TDS-trained method, from the development patients alone.
+
+    Each method's cut maximises Youden's J against RNA activity over the
+    pooled held-out-fold predictions of the CRPC-RA and SCLC patients of
+    the TDS split, on the gene-patient pairs that are finite for the RNA
+    and for every method calibrated here, so that the methods are
+    calibrated on identical observations. The CRPC-RA patients reserved
+    for CRPC-Pluvicto are outside the split and cannot enter. The cuts are
+    applied unchanged to every evaluation cohort and gene set. A method
+    whose fold predictions are absent is reported and has no cut.
     """
+    split = load_tds_split()
+    patients = split.loc[split["Cohort"].isin(PATIENT_TRAINING_COHORTS) & ~split["derived"]]
+    # Fold files name a patient as in the split or without its cohort prefix.
+    patient_of = {name: sample for sample in patients["Sample"] for name in (sample, sample.split("_", 1)[-1])}
+    reserved = set(reserved_crpc_ra_patients()) & set(patients["Sample"])
+    if reserved:
+        raise ValueError(f"Reserved CRPC-RA patients are in the TDS split: {sorted(reserved)}")
+    truth: Optional[pd.DataFrame] = None
+    predictions: Dict[str, pd.DataFrame] = {}
+    for method, (_, column) in DEVELOPMENT_PREDICTIONS.items():
+        paths = _development_fold_paths(method)
+        absent = [path for path in paths if not path.exists()]
+        if absent:
+            warn_missing_input(f"{method} held-out-fold predictions for its activity cut", absent[0])
+            continue
+        parts = [read_long_matrices(path, [column, "truth"], "long", cache_dir) for path in paths]
+        tables = {name: pd.concat([part[name] for part in parts], axis=1) for name in (column, "truth")}
+        kept = [sample for sample in tables[column].columns if sample in patient_of]
+        if {patient_of[sample] for sample in kept} != set(patients["Sample"]) or len(kept) != len(patients):
+            raise ValueError(f"{method}: held-out-fold predictions do not hold each TDS development patient once.")
+        for name, table in tables.items():
+            table = table.loc[:, kept]
+            table.columns = pd.Index([patient_of[sample] for sample in kept])
+            tables[name] = table
+        predictions[method] = tables[column]
+        truth = tables["truth"] if truth is None else truth
+    if truth is None:
+        return pd.DataFrame(columns=CUT_COLUMNS)
+    genes = truth.index
+    for table in predictions.values():
+        genes = genes.intersection(table.index)
+    samples = list(truth.columns)
+    labels = truth.loc[genes, samples].to_numpy(dtype=np.float64)
+    scores = {method: table.loc[genes, samples].to_numpy(dtype=np.float64) for method, table in predictions.items()}
+    shared = common_finite(labels, list(scores.values()))
     rows = []
-    for method in methods:
-        tuned = _phs_youden_cut(method, cache_dir)
-        if tuned is not None and np.isfinite(tuned[0]):
-            rows.append({"method": method, "cut": tuned[0], "basis": "maximum Youden's J over PHS", "youden_j": tuned[1], "n_pairs": tuned[2]})
-    return pd.DataFrame(rows, columns=["method", "cut", "basis", "youden_j", "n_pairs"])
+    for method, matrix in scores.items():
+        cut, youden = youden_cut(labels[shared] >= ACTIVITY_THRESHOLD, matrix[shared])
+        rows.append({
+            "method": method, "calibration_source": DEVELOPMENT_SOURCE, "cohort": "all", "gene_set": "all", "threshold": cut,
+            "youden_j": youden, "n_observations": int(shared.sum()), "evaluation_labels_used": False,
+        })
+    return pd.DataFrame(rows, columns=CUT_COLUMNS)
+
+
+def activity_cut(method: str, labels: np.ndarray, scores: np.ndarray, cohort: str, gene_set: str, cache_dir: Optional[Path] = None) -> Optional[Dict[str, object]]:
+    """The cut at or above which ``method`` calls a gene active, as a row of the threshold table.
+
+    A TDS-trained method takes its development cut (``development_cuts``),
+    whatever the cohort and gene set. A method without development
+    predictions (APEX, EPIC-Seq, the neighbour and training-mean
+    predictors) takes the cut that maximises Youden's J on ``labels`` and
+    ``scores`` themselves, the evaluation observations of one cohort and
+    gene set. That uses the evaluation labels and is therefore optimistic
+    for those methods; the row says so. None when no cut can be set.
+    """
+    if method in DEVELOPMENT_PREDICTIONS:
+        table = development_cuts(cache_dir)
+        row = table.loc[table["method"].eq(method)]
+        return None if row.empty or not np.isfinite(row["threshold"].iloc[0]) else row.iloc[0].to_dict()
+    labels, scores = np.asarray(labels, dtype=bool).ravel(), np.asarray(scores, dtype=np.float64).ravel()
+    finite = np.isfinite(scores)
+    cut, youden = youden_cut(labels[finite], scores[finite])
+    if not np.isfinite(cut):
+        return None
+    return {
+        "method": method, "calibration_source": EVALUATION_SOURCE, "cohort": cohort, "gene_set": gene_set, "threshold": cut,
+        "youden_j": youden, "n_observations": int(finite.sum()), "evaluation_labels_used": True,
+    }

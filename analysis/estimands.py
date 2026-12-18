@@ -17,7 +17,7 @@ import pandas as pd
 from scipy.stats import rankdata
 
 __all__ = [
-    "MIN_CORRELATION_N", "ACTIVITY_THRESHOLD", "DEFAULT_AOR_BOUND", "aor_bound", "set_aor_bound", "BOOTSTRAP_DRAWS", "BOOTSTRAP_SEED",
+    "MIN_CORRELATION_N", "ACTIVITY_THRESHOLD", "DEFAULT_AOR_BOUND", "DE_PADJ", "DE_ABS_LFC", "GSEA_FDR", "aor_bound", "set_aor_bound", "BOOTSTRAP_DRAWS", "BOOTSTRAP_SEED",
     "GeneCorrelation", "gene_spearman", "truth_variance", "weighted_gene_mean", "gvw_spearman", "gvw_spearman_shared",
     "sample_spearman", "sample_errors", "interval_coverage", "auroc", "roc_points", "youden_cut",
     "aor_calls", "threshold_calls", "call_metrics",
@@ -30,7 +30,12 @@ MIN_CORRELATION_N = 5
 # A gene is active in tissue when RNA log2(CPM+1) >= 2 (inclusive, as analysed in the submission).
 ACTIVITY_THRESHOLD = 2.0
 # Active above +bound, inactive below -bound; an activity odds ratio of exactly +/-bound abstains.
-DEFAULT_AOR_BOUND = 3.0
+DEFAULT_AOR_BOUND = 2.0
+# Significance of differential expression (BH-adjusted P and absolute log2 fold change, both strict) and of
+# preranked GSEA (the FDR q-value GSEA reports, with no further correction), wherever they are counted or drawn.
+DE_PADJ = 0.05
+DE_ABS_LFC = 1.0
+GSEA_FDR = 0.05
 _AOR_BOUND = DEFAULT_AOR_BOUND
 BOOTSTRAP_DRAWS = 1000
 BOOTSTRAP_SEED = 42

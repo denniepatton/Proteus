@@ -31,7 +31,7 @@ search as parallel single-GPU SLURM workers sharing one study. The full model ke
 
 Outputs:
 
-- `results_training/xgboost_<features>/`: `optuna.db` (the study),
+- `results_training/tuning_runs/xgboost_<features>/`: `optuna.db` (the study),
   `CV-fold_<k>/validation-fold_<k>_predictions_tumor.tsv` (out-of-fold
   predictions), `cv_summary.json`, `model.ubj`, `model_config.json`.
 - `results_holdout/XGBoost_scalars/<dataset>/predictions_tumor.tsv` and
@@ -141,7 +141,7 @@ hyperparameters and that fixed round count:
 
 ### To report after the run
 
-From `results_training/xgboost_<features>/cv_summary.json` and the study:
+From `results_training/tuning_runs/xgboost_<features>/cv_summary.json` and the study:
 
 - number of completed and pruned trials, and wall-clock budget;
 - selected trial, its hyperparameters and its fixed round count;

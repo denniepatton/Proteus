@@ -65,6 +65,17 @@ def _synthetic_cell(seed: int = 0, n_patients: int = 9, donors=("KP1", "KP2")) -
     )
 
 
+@pytest.fixture(autouse=True)
+def _development_cuts(monkeypatch):
+    """Development cuts of the TDS-trained methods, in place of the held-out-fold predictions they are derived from."""
+    table = pd.DataFrame([
+        {"method": method, "calibration_source": comparators.DEVELOPMENT_SOURCE, "cohort": "all", "gene_set": "all",
+         "threshold": threshold, "youden_j": 0.6, "n_observations": 1000, "evaluation_labels_used": False}
+        for method, threshold in (("Proteus", 1.7), ("XGBoost", 2.4))
+    ], columns=comparators.CUT_COLUMNS)
+    monkeypatch.setattr(comparators, "development_cuts", lambda cache_dir=None: table)
+
+
 def _settings(tmp_path, n_draws: int = 40) -> RunSettings:
     return RunSettings(results_dir=tmp_path, n_draws=n_draws, seed=7, n_workers=1)
 
@@ -402,18 +413,24 @@ def test_sign_flip_test_detects_a_shared_shift_and_weighted_bh_spends_the_budget
         weighted_benjamini_hochberg(p_values, pd.Series(0.0, index=p_values.index))
 
 
-def test_every_compared_method_is_called_at_its_own_phs_cut(monkeypatch):
-    tuned = {"Proteus": (1.7, 0.6, 1000), "EPIC_GEP": (8.1, 0.3, 1000), "APEX": None, "TrainingMean": (2.4, 0.5, 1000)}
-    monkeypatch.setattr(comparators, "_phs_youden_cut", lambda method, cache_dir: tuned[method])
-    cuts = comparators.activity_cuts(["Proteus", "EPIC_GEP", "APEX", "TrainingMean"]).set_index("method")["cut"]
-    # A method without PHS predictions has no cut, so it makes no calls.
-    assert cuts.to_dict() == {"Proteus": 1.7, "EPIC_GEP": 8.1, "TrainingMean": 2.4}
+def test_trained_methods_keep_their_development_cut_and_comparators_are_cut_on_the_evaluation_labels():
+    labels = np.array([False, False, True, True])
+    score = np.array([8.0, 8.05, 8.1, 8.3])
+    # A TDS-trained method is cut on development patients only, whatever is being evaluated.
+    development = comparators.activity_cut("Proteus", labels, score, "CRPC-WCDT", "SetA")
+    assert development["threshold"] == 1.7 and not development["evaluation_labels_used"] and development["cohort"] == "all"
+    assert comparators.activity_cut("Proteus_NoSeq", labels, score, "CRPC-WCDT", "SetA") is None
+    # A comparator without development predictions takes the best cut of the cohort and gene set being scored.
+    evaluation = comparators.activity_cut("EPIC_GEP", labels, score, "CRPC-WCDT", "SetA")
+    assert evaluation["threshold"] == 8.1 and evaluation["youden_j"] == pytest.approx(1.0) and evaluation["evaluation_labels_used"]
+    assert (evaluation["cohort"], evaluation["gene_set"], evaluation["n_observations"]) == ("CRPC-WCDT", "SetA", 4)
 
     truth = np.array([0.0, 1.0, 3.0, 5.0])
-    score = np.array([8.0, 8.2, 8.1, 8.3])
-    assert analysis_utils.compute_onoff_confusion(truth, score)["n_on"] == 4
-    at_cut = analysis_utils.compute_onoff_confusion(truth, score, prediction_threshold=cuts["EPIC_GEP"])
-    assert (at_cut["tp"], at_cut["fp"], at_cut["tn"], at_cut["fn"]) == (2, 1, 1, 0)
+    at_cut = analysis_utils.compute_onoff_confusion(truth, score, prediction_threshold=evaluation["threshold"])
+    assert (at_cut["tp"], at_cut["fp"], at_cut["tn"], at_cut["fn"]) == (2, 0, 2, 0)
+    # Abstention withholds |AOR| <= bound (the bound itself included) and leaves every retained call as it was.
+    gated = analysis_utils.compute_onoff_confusion(truth, score, np.array([-3.0, 2.0, -2.0, 2.5]), 2.0, prediction_threshold=evaluation["threshold"])
+    assert (gated["tp"], gated["fp"], gated["tn"], gated["fn"], gated["n_indet"]) == (1, 0, 1, 0, 2)
 
 
 def test_two_models_are_scored_on_their_shared_pairs_with_paired_differences(tmp_path):
@@ -514,12 +531,11 @@ def _score_fixture():
     return expression, gene_sets, genes
 
 
-def test_enrichment_score_equals_gseapy_and_is_a_property_of_one_sample(monkeypatch):
+def test_enrichment_score_equals_gseapy_and_is_a_property_of_one_sample():
     gseapy = pytest.importorskip("gseapy")
     from analysis import program_scores as ps
 
     expression, gene_sets, genes = _score_fixture()
-    monkeypatch.setattr(ps, "patient_reference", lambda: pd.DataFrame({"mean": 4.0, "sd": 2.0, "n": 50}, index=genes))
     members = ps.program_members(gene_sets, genes, 10)
     scores = ps.ssgsea_enrichment(expression, members, genes)
     reference = gseapy.ssgsea(
@@ -536,7 +552,7 @@ def test_enrichment_score_equals_gseapy_and_is_a_property_of_one_sample(monkeypa
     assert np.allclose(ps.ssgsea_enrichment(tied, members, genes), ps.ssgsea_enrichment(shuffled, members, genes))
 
 
-def test_program_scores_share_one_universe_and_a_floored_reference(monkeypatch):
+def test_compared_matrices_share_one_universe_and_membership_and_display_z_scores_keep_group_differences():
     from analysis import program_scores as ps
 
     expression, gene_sets, genes = _score_fixture()
@@ -544,39 +560,18 @@ def test_program_scores_share_one_universe_and_a_floored_reference(monkeypatch):
     truth.iloc[5, 2] = np.nan  # one RNA value missing: the gene leaves the universe for every table
     universe = ps.ranking_universe(truth, expression)
     assert len(universe) == 399 and "G5" not in universe
-    reference = pd.DataFrame({"mean": 4.0, "sd": 2.0, "n": 50}, index=genes)
-    reference.loc["G0", "sd"] = 0.01  # nearly invariant in the reference: held at the floor
-    monkeypatch.setattr(ps, "patient_reference", lambda: reference)
-    members = {"pair": ["G0", "G1"]}
-    scored = ps.standardized_scores(expression, members)
-    expected = ((expression.loc["G0"] - 4.0) / ps.VARIANCE_FLOOR + (expression.loc["G1"] - 4.0) / 2.0) / 2.0
-    assert np.allclose(scored.loc["pair"], expected)
+    sets = {"thin": ["G0", "G5", "absent"], "kept": ["G10", "G11", "G13"], **gene_sets}
+    # "thin" keeps one gene of the shared universe, below the minimum, so neither matrix scores it.
+    measured, predicted = (ps.score_expression(table, sets, universe, 3) for table in (truth, expression))
+    assert "thin" not in measured.index and list(measured.index) == list(predicted.index)
 
-    tables = {key: pd.DataFrame(value, index=genes, columns=expression.columns) for key, value in zip(
-        ps.MDN_TABLE_KEYS, (0.0, 0.0, 1.0, 1.0, expression.to_numpy(), 1e-6),
-    )}
-    scores = ps.score_predictions(expression, gene_sets, universe, 10, mdn_tables=tables, n_draws=5, seed=0)
-    # Draws from distributions with no spread reproduce the score of the means, and the interval closes on it.
-    assert np.allclose(scores.ssgsea_mc_median, scores.ssgsea, rtol=1e-6) and np.allclose(scores.ssgsea_mc_q5, scores.ssgsea_mc_q95, rtol=1e-6)
-    assert ps.score_predictions(expression, gene_sets, universe, 10, mdn_tables=None, n_draws=5, seed=0).ssgsea_mc_median is None
-
-
-def test_a_program_is_scored_only_on_enough_genes_that_have_reference_parameters(monkeypatch):
-    from analysis import program_scores as ps
-
-    expression, _, genes = _score_fixture()
-    reference = pd.DataFrame({"mean": 4.0, "sd": 2.0, "n": 50}, index=genes.drop(["G2", "G12"]))
-    monkeypatch.setattr(ps, "patient_reference", lambda: reference)
-    gene_sets = {"thin": ["G0", "G1", "G2", "absent"], "kept": ["G10", "G11", "G12", "G13"]}
-    # "thin" has three genes in the universe but two in the reference: below the minimum of 3, it has no score of either kind.
-    scores = ps.score_expression(expression, gene_sets, genes, 3)
-    membership = scores.membership.set_index("program")
-    assert membership.loc["thin", ["n_listed", "n_in_universe", "n_reference_eligible", "n_scored"]].tolist() == [4, 3, 2, 0]
-    assert membership.loc["kept", ["n_in_universe", "n_reference_eligible", "n_scored"]].tolist() == [4, 3, 3]
-    assert list(scores.ssgsea.index) == list(scores.standardized.index) == ["kept"]
-    # Both scores of a program use the same genes.
-    assert ps.program_members(gene_sets, genes, 3) == {"kept": ["G10", "G11", "G13"]}
-    assert np.allclose(scores.standardized.loc["kept"], ((expression.loc[["G10", "G11", "G13"]] - 4.0) / 2.0).mean(axis=0))
+    # A matched scatter standardises each matrix on its own samples; compared groups share one reference.
+    own = ps.zscore_rows(predicted)
+    assert np.allclose(own.mean(axis=1), 0.0) and np.allclose(own.std(axis=1, ddof=1), 1.0)
+    first, second = predicted.iloc[:, :3], predicted.iloc[:, 3:]
+    shared = ps.zscore_rows(first, reference=predicted)
+    assert np.allclose(shared, own.iloc[:, :3])
+    assert np.allclose(shared.mean(axis=1) - ps.zscore_rows(second, reference=predicted).mean(axis=1), (first.mean(axis=1) - second.mean(axis=1)) / predicted.std(axis=1, ddof=1))
 
 
 def test_benchmark_models_are_scored_on_shared_pairs():

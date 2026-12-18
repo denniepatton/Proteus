@@ -19,7 +19,7 @@ TIME_LIMIT="${TIME_LIMIT:-14:00:00}"
 XGB_PYTHON="${XGB_PYTHON:-$(command -v python)}"
 # Offsets worker numbers so a second submission does not repeat the first one's seeds.
 FIRST_WORKER="${FIRST_WORKER:-1}"
-mkdir -p logs "results_training/xgboost_${FEATURES}"
+mkdir -p logs "results_training/tuning_runs/xgboost_${FEATURES}"
 
 # The jobs run this interpreter, so fail here rather than in every worker if it is the wrong environment.
 if ! "${XGB_PYTHON}" -c "import xgboost, sys; sys.exit(0 if xgboost.build_info()['USE_CUDA'] else 1)"; then

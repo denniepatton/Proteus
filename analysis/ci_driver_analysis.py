@@ -102,7 +102,7 @@ _OUTCOME_LABELS: Dict[str, str] = {
     "ci_width": "90% CI width",
     "neg_abs_aor": "-|AOR|",
     "abs_residual": "|residual|",
-    "abstain_flag": "abstain flag (|AOR|<=5)",
+    "abstain_flag": "abstain flag (|AOR| within the run's bound)",
 }
 
 

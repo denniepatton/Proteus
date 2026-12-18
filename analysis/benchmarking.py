@@ -58,7 +58,7 @@ from analysis.estimands import aor_bound
 from analysis.comparators import (
     BASELINES,
     METHODS,
-    activity_cuts,
+    activity_cut,
     load_method_matrix,
     method_path,
     method_paths,
@@ -555,25 +555,28 @@ def _confusion_rows(
     model_order: Sequence[str],
     genes: Sequence[str],
     cohort: str,
-    cuts: Mapping[str, float],
+    gene_set: str,
 ) -> List[Dict[str, Any]]:
-    """On/off confusion of every model over ``genes`` in one population.
+    """On/off confusion of every model over ``genes`` in one cohort, each model at its activity cut.
 
-    ``cuts`` gives the score at or above which each method calls a gene
-    active (``comparators.activity_cuts``); a method without one makes no
+    The cut is that of ``comparators.activity_cut``: the development cut of
+    a TDS-trained method, or, for a method without development predictions,
+    the cut maximising Youden's J on these very observations (optimistic;
+    flagged in ``evaluation_labels_used``). A method without a cut makes no
     calls and has no row. A model with mixture weights has a second row,
-    ``<model> (uncertainty-informed)``, calling only where the activity odds
-    ratio is beyond the run's bound.
+    ``<model> (uncertainty-informed)``: the same calls at the same cut, with
+    the pairs whose |AOR| is within the run's bound withheld.
     """
     rows: List[Dict[str, Any]] = []
     mdn_keys = ("p0_wide", "pi_gamma_wide", "pi_normal_wide")
 
-    def append(row_model: str, confusion: Dict[str, Any]) -> None:
+    def append(row_model: str, confusion: Dict[str, Any], cut: Mapping[str, object]) -> None:
         if confusion.get("n_total", 0) <= 0:
             return
         fpr = float(confusion.get("fpr", float("nan")))
         rows.append({
-            "model": row_model, "cohort": cohort, "uncertainty_rule": f"aor_abs_lt_{aor_bound():g}",
+            "model": row_model, "cohort": cohort, "gene_set": gene_set, "uncertainty_rule": f"abstain_abs_aor_le_{aor_bound():g}",
+            "threshold": cut["threshold"], "calibration_source": cut["calibration_source"], "evaluation_labels_used": cut["evaluation_labels_used"],
             **{name: int(confusion.get(name, 0)) for name in ("n_total", "n_truth_on", "n_truth_off", "n_on", "n_off", "n_indet")},
             **{name: float(confusion.get(name, float("nan"))) for name in ("accuracy", "ppv", "npv", "sensitivity")},
             "fpr": fpr, "specificity": 1.0 - fpr if np.isfinite(fpr) else float("nan"),
@@ -581,34 +584,29 @@ def _confusion_rows(
         })
 
     for model_name in model_order:
-        if model_name not in model_preds or model_name not in cuts:
+        if model_name not in model_preds:
             continue
         pred_wide = model_preds[model_name]
         samples = [sample for sample in pred_wide.columns if sample in truth_wide.columns]
         model_genes = [gene_name for gene_name in genes if gene_name in pred_wide.index]
-        mdn_tables = proteus_mdn.get(model_name, {})
-        if all(mdn_tables.get(key) is not None for key in mdn_keys):
-            mdn_genes = [gene_name for gene_name in model_genes if all(gene_name in mdn_tables[key].index for key in mdn_keys)]
-            mdn_samples = [sample for sample in samples if all(sample in mdn_tables[key].columns for key in mdn_keys)]
-            if len(mdn_genes) >= 5 and len(mdn_samples) >= 3:
-                truth = truth_wide.loc[mdn_genes, mdn_samples].to_numpy(dtype=np.float64).ravel()
-                prediction = pred_wide.loc[mdn_genes, mdn_samples].to_numpy(dtype=np.float64).ravel()
-                activity_odds_ratio = mdn_activity_odds_ratio_wide(
-                    *[mdn_tables[key].loc[mdn_genes, mdn_samples] for key in mdn_keys],
-                ).to_numpy(dtype=np.float64).ravel()
-                append(model_name, compute_onoff_confusion(truth, prediction, threshold=ONOFF_THRESHOLD, prediction_threshold=cuts[model_name]))
-                append(f"{model_name} (uncertainty-informed)", compute_onoff_confusion(
-                    truth, prediction, activity_odds_ratio_flat=activity_odds_ratio,
-                    lower_threshold=-aor_bound(), upper_threshold=aor_bound(), threshold=ONOFF_THRESHOLD,
-                ))
-                continue
         if len(samples) < 3 or len(model_genes) < 5:
             continue
-        append(model_name, compute_onoff_confusion(
-            truth_wide.loc[model_genes, samples].to_numpy(dtype=np.float64).ravel(),
-            pred_wide.loc[model_genes, samples].to_numpy(dtype=np.float64).ravel(),
-            threshold=ONOFF_THRESHOLD, prediction_threshold=cuts[model_name],
-        ))
+        truth = truth_wide.loc[model_genes, samples].to_numpy(dtype=np.float64).ravel()
+        prediction = pred_wide.loc[model_genes, samples].to_numpy(dtype=np.float64).ravel()
+        paired = np.isfinite(truth) & np.isfinite(prediction)
+        cut = activity_cut(model_name, truth[paired] >= ONOFF_THRESHOLD, prediction[paired], cohort, gene_set)
+        if cut is None:
+            continue
+        append(model_name, compute_onoff_confusion(truth, prediction, threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"])), cut)
+        mdn_tables = proteus_mdn.get(model_name, {})
+        if all(mdn_tables.get(key) is not None for key in mdn_keys):
+            activity_odds_ratio = mdn_activity_odds_ratio_wide(
+                *[mdn_tables[key].reindex(index=model_genes, columns=samples) for key in mdn_keys],
+            ).to_numpy(dtype=np.float64).ravel()
+            append(f"{model_name} (uncertainty-informed)", compute_onoff_confusion(
+                truth, prediction, activity_odds_ratio_flat=activity_odds_ratio, abstain_bound=aor_bound(),
+                threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"]),
+            ), cut)
     return rows
 
 
@@ -617,7 +615,6 @@ def _view_confusion_rows(
     model_preds: Mapping[str, pd.DataFrame],
     proteus_mdn: Mapping[str, Mapping[str, Optional[pd.DataFrame]]],
     cohort: str,
-    cuts: Mapping[str, float],
 ) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
     """Confusion rows of one population for every model view and call gene set."""
     rows: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -630,7 +627,7 @@ def _view_confusion_rows(
         for view_name, view_models in benchmark_model_views().items():
             view_order = _call_view_models(view_name, view_models, model_preds)
             if view_order:
-                rows[(view_name, gs_display)] = _confusion_rows(truth_wide, model_preds, proteus_mdn, view_order, genes, cohort, cuts)
+                rows[(view_name, gs_display)] = _confusion_rows(truth_wide, model_preds, proteus_mdn, view_order, genes, cohort, gs_display)
     return rows
 
 
@@ -980,8 +977,6 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
                 pooled_aor_abs_residual.append(np.abs(_t_aor - _p_aor)[_valid_aor])
                 _pooled_gene_labels_aor.append(_gene_labels_aor_2d[_valid_aor])
 
-        cut_table = activity_cuts(list(model_preds))
-        cuts = dict(zip(cut_table["method"], cut_table["cut"]))
         for gs_display, gs_key in _ROC_GENE_SETS.items():
             if not gene_list_available(gs_key):
                 continue
@@ -1015,7 +1010,7 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
                 pair_store["truth_flat"].append(flattened["truth_flat"])
                 pair_store["activity_odds_ratio_flat"].append(flattened["activity_odds_ratio_flat"])
 
-        for key, rows in _view_confusion_rows(truth_wide, model_preds, proteus_mdn, cohort, cuts).items():
+        for key, rows in _view_confusion_rows(truth_wide, model_preds, proteus_mdn, cohort).items():
             confusion_rows.setdefault(key, []).extend(rows)
 
     metrics_table = pd.DataFrame(all_metrics_rows)
@@ -1145,7 +1140,7 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
             args.overwrite,
             conf_df,
             os.path.join(view_out, stem),
-            title=f"On/Off Confusion - {gs_display} (abs(AOR) < {aor_bound():g}), by cohort",
+            title=f"On/Off Confusion - {gs_display} (withheld where |AOR| \u2264 {aor_bound():g}), by cohort",
             model_order=[model for model in ("Proteus (uncertainty-informed)", *benchmark_model_views()[view_name]) if model in present_models],
             cohort_order=list(PATIENT_BENCHMARK_COHORTS),
         )

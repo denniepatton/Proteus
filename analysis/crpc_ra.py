@@ -24,15 +24,12 @@ from analysis.analysis_utils import (
     load_palette,
     load_subtypes,
     load_truth,
-    MDN_DRAW_SEED,
     MIN_CORRELATION_N,
     PROJECT_ROOT,
     read_long_matrices,
     STANDARD_GENE_SETS,
 )
-from analysis.program_scores import (
-    SHORTLIST_MIN_SIZE, ProgramScores, floor_sensitivity, ranking_universe, score_expression, score_predictions, write_score_tables,
-)
+from analysis.program_scores import SHORTLIST_MIN_SIZE, ranking_universe, score_expression, write_score_tables, zscore_rows
 from analysis.pipeline_config import DISCOVERY_PROTEUS_PATHS
 from analysis.plot_utils import add_tfx_size_legend, clinical_correlation_scatter, double_heatmap
 from analysis.cohorts import load_crpc_ra_pluvicto_key, load_tds_split, load_wgs_depth
@@ -44,8 +41,6 @@ from analysis.common import (
     CROSSCOHORT_DRAW_PRIORITY,
     crosscohort_priority,
     crpc_ra_display_subtypes,
-    dedupe_names_preserve_order,
-    filter_prediction_bundle_to_genes,
     filter_prediction_bundle_to_samples,
     filter_wide_to_samples,
     load_filtered_subtypes_for_reference,
@@ -58,7 +53,7 @@ from analysis.common import (
     warn_missing_input,
     write_table,
 )
-from analysis.differential_expression import compare_limma_designs, load_shortlist_sets, precision_weights, run_weighted_limma_suite
+from analysis.differential_expression import load_shortlist_sets, precision_weights
 from analysis.paired_visits import run_paired_variants
 from analysis.specimen_effects import SPECIMEN_METADATA_PATH, load_specimen_metadata
 from analysis.oof_diagnostics import nice_square_ticks, truth_pred_correlation_values
@@ -113,51 +108,17 @@ _CRPC_RA_PAIRED_FEATURE_DISPLAY: Dict[str, str] = {
 }
 _CRPC_RA_PLUVICTO_KEY_PATH: Path = PROJECT_ROOT / "reference" / "CRPC-RA-Pluvicto_key.tsv"
 _CRPC_RA_FULL_HOLDOUT_PREDICTIONS: str = "results_holdout/BioDVN/CRPC-RA/predictions_tumor.tsv"
-_CRPC_RA_PLUVICTO_TREATMENT_GENES: Tuple[str, ...] = (
-    "ZNF750",
-    "ADH1B",
-    "KCNH6",
-    "PCDHB5",
-    "TOX3",
-    "ELF5",
-    "KCNQ2",
-    "GRHL2",
-    "EDN2",
-    "CACNA2D1",
-    "SAMD11",
-    "SSTR2",
-    "FSCN2",
-    "LRRC31",
-    "KCNG1",
-    "KRT7",
-    "HUNK",
-    "MAP1B",
-    "SMOC1",
-    "RANBP3L",
-    "DLL3",
-    "KLK3",
-)
+# Features followed across the paired visits: three signatures (ssGSEA) and single genes (predicted expression).
+# Each is drawn at cycle 1 and end stage beside the end-stage tumor RNA, and the genes enter the paired-change tables.
 _CRPC_RA_PLUVICTO_PAIRED_FEATURES: Tuple[str, ...] = (
+    "ARG.10",
+    "NE.10",
+    "CCP.31",
     "FOLH1",
+    "AR",
+    "ASCL1",
     "DLL3",
-    "KLK3",
-    "STEAP1",
     "INSM1",
-    "KLK2",
-    "ASCL1",
-    "AR",
-    "ARG.10",
-    "NE.10",
-    "CCP.31",
-)
-_CRPC_RA_PLUVICTO_PAIRED_RNA_FEATURES: Tuple[str, ...] = (
-    "ARG.10",
-    "NE.10",
-    "CCP.31",
-    "FOLH1",
-    "AR",
-    "ASCL1",
-    "DLL3",
     "KLK3",
     "HES6",
     "SCG2",
@@ -166,6 +127,11 @@ _CRPC_RA_PLUVICTO_PAIRED_RNA_FEATURES: Tuple[str, ...] = (
     "KLK2",
     "ONECUT2",
     "TPBG",
+    "TMPRSS2",
+    "STEAP2",
+    "PSCA",
+    "TBX3",
+    "EGFR",
 )
 
 
@@ -716,59 +682,49 @@ def crosscohort_score_scatter(
 
 
 def program_score_scatters(
-    truth: ProgramScores,
-    predicted: ProgramScores,
+    truth: pd.DataFrame,
+    predicted: pd.DataFrame,
     sample_meta: pd.DataFrame,
     scatter_dir: str,
     *,
     label: str,
-    n_draws: int,
     overwrite: bool,
     programs: Optional[Sequence[str]] = None,
     **scatter_options: Any,
 ) -> None:
-    """Measured against predicted score of every program, once per score: ``<program>_{ssgsea,ssgsea_mc,standardized}.pdf``."""
+    """Measured against predicted ssGSEA score of every program, as z-scores: ``<program>_ssgsea_zscore.pdf``.
+
+    Measured and predicted enrichment scores are z-scored separately across
+    the samples shown, so the panel compares where each sample sits among
+    the others, not the two scales.
+    """
     ensure_dir(scatter_dir)
-    views = [
-        ("ssgsea", truth.ssgsea, predicted.ssgsea, None, None, "ssGSEA enrichment score", "predicted means"),
-        ("standardized", truth.standardized, predicted.standardized, None, None, "standardized expression score", "predicted means"),
-    ]
-    if predicted.ssgsea_mc_median is not None:
-        views.insert(1, (
-            "ssgsea_mc", truth.ssgsea, predicted.ssgsea_mc_median, predicted.ssgsea_mc_q5, predicted.ssgsea_mc_q95,
-            "ssGSEA enrichment score", f"median of {n_draws:,} draws, 90% interval",
-        ))
-    for stem, measured, estimate, low, high, score_label, described in views:
-        for program in measured.index.intersection(estimate.index):
-            if programs is not None and program not in programs:
-                continue
-            maybe(
-                crosscohort_score_scatter,
-                overwrite,
-                measured.loc[program],
-                estimate.loc[program].dropna(),
-                sample_meta,
-                os.path.join(scatter_dir, f"{program}_{stem}"),
-                title=f"{label} \u2014 {program} {score_label} ({described})",
-                x_label=f"RNA-Seq {score_label}",
-                y_label=f"Predicted {score_label}",
-                pred_ci_lo=low.loc[program] if low is not None else None,
-                pred_ci_hi=high.loc[program] if high is not None else None,
-                **scatter_options,
-            )
+    shared = truth.columns.intersection(predicted.columns)
+    truth_z, predicted_z = zscore_rows(truth[shared]), zscore_rows(predicted[shared])
+    for program in truth_z.index.intersection(predicted_z.index):
+        if programs is not None and program not in programs:
+            continue
+        maybe(
+            crosscohort_score_scatter,
+            overwrite,
+            truth_z.loc[program],
+            predicted_z.loc[program],
+            sample_meta,
+            os.path.join(scatter_dir, f"{program}_ssgsea_zscore"),
+            title=f"{label} \u2014 {program} ssGSEA (z-score of the enrichment score)",
+            x_label="RNA-Seq ssGSEA z-score",
+            y_label="Predicted ssGSEA z-score",
+            **scatter_options,
+        )
 
 
-def _crpc_ra_feature_y_label(feature_name: str, *, predicted: bool) -> str:
+def _crpc_ra_feature_y_label(feature_name: str) -> str:
     display_name = CRPC_RA_SHORTLIST_DISPLAY.get(
         feature_name,
         _CRPC_RA_PAIRED_FEATURE_DISPLAY.get(feature_name, feature_name),
     )
     if feature_name in CRPC_RA_SHORTLIST_DISPLAY:
-        if predicted:
-            return f"Predicted {display_name} ssGSEA score"
-        return f"{display_name} ssGSEA score"
-    if predicted:
-        return "Predicted expression (log2CPM+1)"
+        return f"{display_name} ssGSEA z-score"
     return "Expression (log2CPM+1)"
 
 
@@ -784,39 +740,23 @@ def _available_samples(expr_wide: pd.DataFrame, sample_names: Sequence[Any]) -> 
 
 
 def _shortlist_enrichment(expr_wide: pd.DataFrame, sample_names: Sequence[Any], universe: pd.Index) -> pd.DataFrame:
-    """Shortlist ssGSEA enrichment scores of the selected samples, ranked over ``universe``.
-
-    The feature analyses (paired visits, treated against untreated) follow
-    this one score per program; it depends on a sample alone, so scores of
-    different matrices on one universe are comparable.
-    """
+    """Shortlist ssGSEA enrichment scores of the selected samples, ranked over ``universe``."""
     selected = _available_samples(expr_wide, sample_names)
     if not selected:
         return pd.DataFrame()
-    return score_expression(expr_wide[selected], load_shortlist_sets(), universe, SHORTLIST_MIN_SIZE).ssgsea
+    return score_expression(expr_wide[selected], load_shortlist_sets(), universe, SHORTLIST_MIN_SIZE)
 
 
-def compute_crpc_ra_shortlist_score_bundle(
-    truth_wide: pd.DataFrame,
-    pred_wide: pd.DataFrame,
-    *,
-    mdn_tables: Optional[Dict[str, Any]],
-    n_draws: int,
-) -> Dict[str, Any]:
+def compute_crpc_ra_shortlist_score_bundle(truth_wide: pd.DataFrame, pred_wide: pd.DataFrame) -> Dict[str, Any]:
     """Score the CRPC-RA measured and predicted shortlist programs once, on one ranking universe."""
     common_samples = truth_wide.columns.intersection(pred_wide.columns)
     shortlist_sets = load_shortlist_sets()
     universe = ranking_universe(truth_wide[common_samples], pred_wide[common_samples])
-    print(f"    Shortlist scores: CRPC-RA ({len(common_samples)} samples, {len(universe):,} genes, {n_draws:,} draws)")
+    print(f"    Shortlist scores: CRPC-RA ({len(common_samples)} samples, {len(universe):,} genes)")
     return {
         "common_samples": common_samples,
         "truth": score_expression(truth_wide[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE),
-        "predicted": score_predictions(
-            pred_wide[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE,
-            mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED,
-        ),
-        "floor_sensitivity": floor_sensitivity(pred_wide[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE, truth_wide[common_samples]),
-        "n_draws": n_draws,
+        "predicted": score_expression(pred_wide[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE),
     }
 
 
@@ -1097,205 +1037,11 @@ def _lighten_hex_color(hex_color: str, factor: float = 0.55) -> str:
     return f"#{red_out:02X}{green_out:02X}{blue_out:02X}"
 
 
-def _plot_crpc_ra_group_violin(
-    group_df: pd.DataFrame,
-    out_path: str,
-    *,
-    title: str,
-    y_label: str,
-) -> None:
-    """Plot a two-group publication boxplot via R/ggplot."""
-    from scipy.stats import mannwhitneyu
-
-    if not {"group", "value"}.issubset(group_df.columns):
-        return
-    working = group_df.copy()
-    working["group"] = working["group"].astype(str)
-    working["value"] = pd.to_numeric(working["value"], errors="coerce")
-    working = working.dropna(subset=["group", "value"])
-    group_order = [
-        group_name
-        for group_name in ["Untreated", "Pluvicto-Treated"]
-        if group_name in set(working["group"])
-    ]
-    if len(group_order) < 2:
-        return
-
-    grouped = [
-        working.loc[working["group"] == group_name, "value"].astype(float).values
-        for group_name in group_order
-    ]
-    if any(len(values) == 0 for values in grouped):
-        return
-
-    p_value = float(mannwhitneyu(grouped[0], grouped[1], alternative="two-sided").pvalue)
-    bracket_label = "ns" if p_value >= 0.05 else format_pval(p_value)
-    _render_crpc_ra_boxplot_r(
-        working.loc[working["group"].isin(group_order), ["group", "value"]],
-        out_path,
-        title=title,
-        y_label=y_label,
-        group_order=group_order,
-        group_colors={
-            "Untreated": "#D3D3D3",
-            "Pluvicto-Treated": "#2F4F4F",
-        },
-        brackets=[("Untreated", "Pluvicto-Treated", bracket_label)],
-        width_in=1.45,
-        height_in=1.65,
-    )
-
-
 def _paired_wilcoxon_label(values_a: np.ndarray, values_b: np.ndarray) -> str:
     if len(values_a) < 2 or len(values_b) < 2:
         return "n/a"
     p_value = exact_paired_wilcoxon_pvalue(values_a, values_b)
     return "ns" if p_value >= 0.05 else format_pval(p_value)
-
-
-def _plot_crpc_ra_paired_violin(
-    paired_df: pd.DataFrame,
-    out_path: str,
-    *,
-    title: str,
-    y_label: str,
-) -> None:
-    """Plot paired C1-versus-PT publication boxplots via R/ggplot."""
-    if not {"patient_id", "visit", "value"}.issubset(paired_df.columns):
-        return
-    working = paired_df.copy()
-    working["patient_id"] = working["patient_id"].astype(str)
-    working["visit"] = working["visit"].astype(str)
-    working["value"] = pd.to_numeric(working["value"], errors="coerce")
-    working = working.dropna(subset=["patient_id", "visit", "value"])
-    visit_order = ["C1", "Death"]
-    wide = (
-        working.pivot_table(index="patient_id", columns="visit", values="value", aggfunc="first")
-        .reindex(columns=visit_order)
-        .dropna()
-    )
-    if wide.empty:
-        return
-
-    c1_values = wide["C1"].astype(float).values
-    pt_values = wide["Death"].astype(float).values
-    plot_df = pd.DataFrame(
-        {
-            "group": (["C1"] * len(c1_values)) + (["PT"] * len(pt_values)),
-            "value": np.concatenate([c1_values, pt_values]),
-        }
-    )
-    bracket_label = _paired_wilcoxon_label(c1_values, pt_values)
-    _render_crpc_ra_boxplot_r(
-        plot_df,
-        out_path,
-        title=title,
-        y_label=y_label,
-        group_order=["C1", "PT"],
-        group_colors={
-            "C1": "#006D77",
-            "PT": "#D31F11",
-        },
-        brackets=[("C1", "PT", bracket_label)],
-        extra_text=f"Exact paired Wilcoxon; n = {len(wide)}",
-        width_in=1.45,
-        height_in=1.65,
-    )
-
-
-def _plot_crpc_ra_paired_with_arpc_nepc_box(
-    paired_df: pd.DataFrame,
-    arpc_values: pd.Series,
-    nepc_values: pd.Series,
-    out_path: str,
-    *,
-    title: str,
-    y_label: str,
-) -> None:
-    """Plot paired C1/PT box plots plus pure-ARPC and pure-NEPC reference boxes."""
-    from scipy.stats import mannwhitneyu
-
-    if not {"patient_id", "visit", "value"}.issubset(paired_df.columns):
-        return
-    working = paired_df.copy()
-    working["patient_id"] = working["patient_id"].astype(str)
-    working["visit"] = working["visit"].astype(str)
-    working["value"] = pd.to_numeric(working["value"], errors="coerce")
-    working = working.dropna(subset=["patient_id", "visit", "value"])
-    visit_order = ["C1", "Death"]
-    wide = (
-        working.pivot_table(index="patient_id", columns="visit", values="value", aggfunc="first")
-        .reindex(columns=visit_order)
-        .dropna()
-    )
-    arpc_series = pd.to_numeric(arpc_values, errors="coerce").dropna().astype(float)
-    nepc_series = pd.to_numeric(nepc_values, errors="coerce").dropna().astype(float)
-    if wide.empty or arpc_series.empty or nepc_series.empty:
-        return
-
-    c1_values = wide["C1"].astype(float).values
-    pt_values = wide["Death"].astype(float).values
-    arpc_only_values = arpc_series.values.astype(float)
-    nepc_only_values = nepc_series.values.astype(float)
-
-    def _pairwise_mwu_label(values_a: np.ndarray, values_b: np.ndarray) -> str:
-        if len(values_a) < 2 or len(values_b) < 2:
-            return "n/a"
-        try:
-            p_value = float(mannwhitneyu(values_a, values_b, alternative="two-sided").pvalue)
-        except ValueError:
-            return "n/a"
-        if not np.isfinite(p_value):
-            return "n/a"
-        return "ns" if p_value >= 0.05 else format_pval(p_value)
-
-    def _summary_line(label: str, values: np.ndarray) -> str:
-        if values.size == 0:
-            return f"{label}: median=NA, IQR=NA"
-        quartiles = np.percentile(values, [25.0, 50.0, 75.0])
-        q1, median, q3 = float(quartiles[0]), float(quartiles[1]), float(quartiles[2])
-        return f"{label}: median={median:.3f}, IQR=[{q1:.3f}, {q3:.3f}]"
-
-    p_c1_pt = _paired_wilcoxon_label(c1_values, pt_values)
-    p_pt_arpc = _pairwise_mwu_label(pt_values, arpc_only_values)
-    p_pt_nepc = _pairwise_mwu_label(pt_values, nepc_only_values)
-    p_arpc_nepc = _pairwise_mwu_label(arpc_only_values, nepc_only_values)
-
-    plot_df = pd.DataFrame(
-        {
-            "group": (
-                (["C1"] * len(c1_values))
-                + (["PT"] * len(pt_values))
-                + (["ARPC"] * len(arpc_only_values))
-                + (["NEPC"] * len(nepc_only_values))
-            ),
-            "value": np.concatenate([c1_values, pt_values, arpc_only_values, nepc_only_values]),
-        }
-    )
-    palette = load_palette()
-    _render_crpc_ra_boxplot_r(
-        plot_df,
-        out_path,
-        title=title,
-        y_label=y_label,
-        group_order=["C1", "PT", "ARPC", "NEPC"],
-        group_colors={
-            "C1": "#006D77",
-            "PT": "#D31F11",
-            "ARPC": palette.get("ARPC", "#0077BB"),
-            "NEPC": palette.get("NEPC", "#EE7733"),
-        },
-        brackets=[],
-        extra_text=(
-            f"n: pairs={len(wide)}, (PT)ARPC={len(arpc_series)}, (PT)NEPC={len(nepc_series)}\n"
-            f"p: C1-PT {p_c1_pt} (exact paired Wilcoxon); other contrasts MWU\n"
-            f"PT-ARPC {p_pt_arpc}; PT-NEPC {p_pt_nepc}; ARPC-NEPC {p_arpc_nepc}\n"
-            f"{_summary_line('C1', c1_values)} | {_summary_line('PT', pt_values)} | "
-            f"{_summary_line('ARPC', arpc_only_values)} | {_summary_line('NEPC', nepc_only_values)}"
-        ),
-        width_in=2.05,
-        height_in=1.85,
-    )
 
 
 def _plot_crpc_ra_paired_with_reference_box(
@@ -1486,10 +1232,10 @@ def run_crpc_ra_shortlist_score_scatters(
         score_meta = display_subtypes_df.reindex(common_samples).copy()
 
     score_out = os.path.join(cohort_out, "ShortlistScores")
-    write_score_tables(Path(score_out), score_bundle["predicted"], score_bundle["truth"], score_bundle["floor_sensitivity"])
+    write_score_tables(Path(score_out), score_bundle["predicted"], score_bundle["truth"])
     program_score_scatters(
         score_bundle["truth"], score_bundle["predicted"], score_meta, os.path.join(score_out, "scatter_plots"),
-        label="CRPC-RA", n_draws=score_bundle["n_draws"], overwrite=overwrite,
+        label="CRPC-RA", overwrite=overwrite,
         color_column="subtype", legend_title="Subtype", fit_line_color="#7A7A7A",
     )
 
@@ -1595,82 +1341,24 @@ def run_crpc_ra_pure_phenotype_heatmap(
     )
 
 
-def _plot_crpc_ra_pluvicto_treatment_boxplot(
-    gene_name: str,
-    untreated_truth: np.ndarray,
-    untreated_pred: np.ndarray,
-    treated_truth: np.ndarray,
-    treated_pred: np.ndarray,
-    out_path: str,
-    *,
-    p_truth: float,
-    p_pred: float,
-    n_untreated_truth: int,
-    n_untreated_pred: int,
-    n_treated_truth: int,
-    n_treated_pred: int,
-) -> None:
-    """Plot a four-box CRPC-RA comparison via R/ggplot."""
-    plot_df = pd.DataFrame(
-        {
-            "group": (
-                ["Untreated RNA-Seq"] * int(len(untreated_truth))
-                + ["Untreated Predicted"] * int(len(untreated_pred))
-                + ["Pluvicto-Treated RNA-Seq"] * int(len(treated_truth))
-                + ["Pluvicto-Treated Predicted"] * int(len(treated_pred))
-            ),
-            "value": np.concatenate([untreated_truth, untreated_pred, treated_truth, treated_pred]).astype(float),
-        }
-    )
-    group_order = [
-        "Untreated RNA-Seq",
-        "Untreated Predicted",
-        "Pluvicto-Treated RNA-Seq",
-        "Pluvicto-Treated Predicted",
-    ]
-    bracket_truth = "ns" if float(p_truth) >= 0.05 else format_pval(float(p_truth))
-    bracket_pred = "ns" if float(p_pred) >= 0.05 else format_pval(float(p_pred))
-    _render_crpc_ra_boxplot_r(
-        plot_df,
-        out_path,
-        title=f"CRPC-RA Pluvicto vs Untreated - {gene_name}",
-        y_label="Expression (log2CPM+1)",
-        group_order=group_order,
-        group_colors={
-            "Untreated RNA-Seq": "#007191",
-            "Untreated Predicted": "#F97C00",
-            "Pluvicto-Treated RNA-Seq": "#007191",
-            "Pluvicto-Treated Predicted": "#F97C00",
-        },
-        brackets=[
-            ("Untreated RNA-Seq", "Pluvicto-Treated RNA-Seq", bracket_truth),
-            ("Untreated Predicted", "Pluvicto-Treated Predicted", bracket_pred),
-        ],
-        extra_text=(
-            f"Untreated RNA n={n_untreated_truth}, Pred n={n_untreated_pred}\n"
-            f"Pluvicto-Treated RNA n={n_treated_truth}, Pred n={n_treated_pred}"
-        ),
-        width_in=1.75,
-        height_in=1.75,
-    )
-
-
 def run_crpc_ra_pluvicto_vs_untreated_analysis(
-    truth_wide: pd.DataFrame,
-    pred_wide: pd.DataFrame,
     cohort_out: str,
     *,
     death_bundle: Dict[str, Any],
     subtypes_df: Optional[pd.DataFrame],
     death_subtypes_df: Optional[pd.DataFrame],
-    all_crpc_ra_pred_wide: Optional[pd.DataFrame],
-    all_crpc_ra_subtypes_df: Optional[pd.DataFrame],
     minimum_tfx: float,
     overwrite: bool,
 ) -> None:
-    """Expand CRPC-RA Pluvicto outputs across untreated, paired, and limma views."""
-    from scipy.stats import mannwhitneyu
+    """Cycle 1 against end stage in the patients shared by CRPC-Pluvicto and CRPC-RA.
 
+    Writes the pairing audits and paired-change tables, the paired panels of
+    the followed features beside the end-stage tumor RNA
+    (``paired_c1-death-rna/``) and the paired differential expression
+    (``Pluvicto_pharmacodynamics/paired_variants/``). Every overlap patient
+    with both cfDNA libraries is paired; tumor RNA decides only which
+    patients appear in the RNA panels.
+    """
     cohort_truth_wide = load_truth("CRPC-RA")
     reference_truth_samples = cohort_truth_wide.columns.astype(str).tolist()
     if minimum_tfx > 0.0:
@@ -1748,11 +1436,6 @@ def run_crpc_ra_pluvicto_vs_untreated_analysis(
         missing_overlap_predictions = [
             sample_name for sample_name in missing_overlap_predictions if sample_name not in overlap_pred_wide.columns
         ]
-    common_prediction_samples = full_truth_wide.columns.intersection(overlap_pred_wide.columns)
-    if len(common_prediction_samples) == 0:
-        print("    [skip] CRPC-RA Pluvicto-vs-Untreated: no overlapping truth/prediction samples")
-        return
-
     missing_paired_predictions = [
         sample_name for sample_name in paired_target_samples if sample_name not in overlap_pred_wide.columns
     ]
@@ -1763,174 +1446,8 @@ def run_crpc_ra_pluvicto_vs_untreated_analysis(
             + ", ".join(sorted(missing_paired_predictions))
         )
 
-    treated_pred_samples = [sample_name for sample_name in treated_truth_samples if sample_name in common_prediction_samples]
-    missing_rnaseq_predictions = [
-        sample_name for sample_name in treated_truth_samples if sample_name not in treated_pred_samples
-    ]
-    untreated_pred_samples = [sample_name for sample_name in untreated_truth_samples if sample_name in common_prediction_samples]
-
-    print(
-        "    CRPC-RA Pluvicto-vs-Untreated: "
-        f"{len(treated_truth_samples)} Pluvicto-treated vs {len(untreated_truth_samples)} untreated RNA-seq samples"
-    )
-    print(
-        "    CRPC-RA Pluvicto-vs-Untreated predictions: "
-        f"{len(treated_pred_samples)} treated and {len(untreated_pred_samples)} untreated samples with end-stage predictions"
-    )
-    if missing_rnaseq_predictions:
-        print(
-            "    CRPC-RA RNA-seq overlap: continuing truth-only treated-vs-untreated outputs without predictions for "
-            + ", ".join(sorted(missing_rnaseq_predictions))
-        )
-    if len(treated_truth_samples) == 0 or len(untreated_truth_samples) == 0:
-        print("    [skip] CRPC-RA Pluvicto-vs-Untreated: one comparison group is empty")
-        return
-
     analysis_out = ensure_dir(os.path.join(cohort_out, "CRPC-RA_Pluvicto-vs-Untreated"))
-    true_pred_out = ensure_dir(os.path.join(analysis_out, "treated-vs-untreated_true-vs-pred"))
-    pd.DataFrame(
-        {
-            "sample": untreated_truth_samples + treated_truth_samples,
-            "group": (["Untreated"] * len(untreated_truth_samples)) + (["Pluvicto-Treated"] * len(treated_truth_samples)),
-        }
-    ).to_csv(os.path.join(analysis_out, "sample_groups.tsv"), sep="\t", index=False)
-    rows: List[Dict[str, Any]] = []
-    for gene_name in _CRPC_RA_PLUVICTO_TREATMENT_GENES:
-        truth_present = gene_name in full_truth_wide.index
-        pred_present = gene_name in overlap_pred_wide.index
-        if not truth_present or not pred_present:
-            rows.append(
-                {
-                    "gene": gene_name,
-                    "status": "missing_gene",
-                    "in_truth": bool(truth_present),
-                    "in_prediction": bool(pred_present),
-                }
-            )
-            continue
-
-        untreated_truth = pd.to_numeric(full_truth_wide.loc[gene_name, untreated_truth_samples], errors="coerce").dropna().to_numpy(dtype=float)
-        treated_truth = pd.to_numeric(full_truth_wide.loc[gene_name, treated_truth_samples], errors="coerce").dropna().to_numpy(dtype=float)
-        untreated_pred = pd.to_numeric(overlap_pred_wide.loc[gene_name, untreated_pred_samples], errors="coerce").dropna().to_numpy(dtype=float)
-        treated_pred = pd.to_numeric(overlap_pred_wide.loc[gene_name, treated_pred_samples], errors="coerce").dropna().to_numpy(dtype=float)
-
-        if min(len(untreated_truth), len(treated_truth), len(untreated_pred), len(treated_pred)) == 0:
-            rows.append(
-                {
-                    "gene": gene_name,
-                    "status": "insufficient_values",
-                    "n_untreated_truth": int(len(untreated_truth)),
-                    "n_treated_truth": int(len(treated_truth)),
-                    "n_untreated_pred": int(len(untreated_pred)),
-                    "n_treated_pred": int(len(treated_pred)),
-                }
-            )
-            continue
-
-        p_truth = float(mannwhitneyu(untreated_truth, treated_truth, alternative="two-sided").pvalue)
-        p_pred = float(mannwhitneyu(untreated_pred, treated_pred, alternative="two-sided").pvalue)
-        rows.append(
-            {
-                "gene": gene_name,
-                "status": "ok",
-                "n_untreated_truth": int(len(untreated_truth)),
-                "n_treated_truth": int(len(treated_truth)),
-                "n_untreated_pred": int(len(untreated_pred)),
-                "n_treated_pred": int(len(treated_pred)),
-                "median_untreated_truth": float(np.median(untreated_truth)),
-                "median_treated_truth": float(np.median(treated_truth)),
-                "median_untreated_pred": float(np.median(untreated_pred)),
-                "median_treated_pred": float(np.median(treated_pred)),
-                "mwu_p_truth": p_truth,
-                "mwu_p_pred": p_pred,
-            }
-        )
-        maybe(
-            _plot_crpc_ra_pluvicto_treatment_boxplot,
-            overwrite,
-            gene_name,
-            untreated_truth,
-            untreated_pred,
-            treated_truth,
-            treated_pred,
-            os.path.join(true_pred_out, gene_name),
-            p_truth=p_truth,
-            p_pred=p_pred,
-            n_untreated_truth=len(untreated_truth_samples),
-            n_untreated_pred=len(untreated_pred_samples),
-            n_treated_truth=len(treated_truth_samples),
-            n_treated_pred=len(treated_pred_samples),
-        )
-
-    stats_df = pd.DataFrame(rows)
-    if not stats_df.empty:
-        stats_df.to_csv(os.path.join(true_pred_out, "gene_boxplot_stats.tsv"), sep="\t", index=False)
-
-    rna_samples = untreated_truth_samples + treated_truth_samples
-    truth_scores = _shortlist_enrichment(
-        full_truth_wide, rna_samples, ranking_universe(full_truth_wide[_available_samples(full_truth_wide, rna_samples)]),
-    )
-    truth_only_out = ensure_dir(os.path.join(analysis_out, "treated-vs-untreated_rna-seq"))
-    truth_feature_rows: List[Dict[str, Any]] = []
-    for feature_name in _CRPC_RA_PLUVICTO_PAIRED_FEATURES:
-        feature_series = _extract_expression_or_score_series(
-            full_truth_wide,
-            truth_scores,
-            feature_name,
-            untreated_truth_samples + treated_truth_samples,
-        )
-        if feature_series.empty:
-            continue
-        untreated_vals = feature_series.reindex(untreated_truth_samples).dropna().to_numpy(dtype=float)
-        treated_vals = feature_series.reindex(treated_truth_samples).dropna().to_numpy(dtype=float)
-        if min(len(untreated_vals), len(treated_vals)) == 0:
-            continue
-        truth_feature_rows.append(
-            {
-                "feature": feature_name,
-                "n_untreated": int(len(untreated_vals)),
-                "n_treated": int(len(treated_vals)),
-                "median_untreated": float(np.median(untreated_vals)),
-                "median_treated": float(np.median(treated_vals)),
-                "mwu_p": float(mannwhitneyu(untreated_vals, treated_vals, alternative="two-sided").pvalue),
-            }
-        )
-        group_rows = pd.DataFrame(
-            {
-                "group": (["Untreated"] * len(untreated_vals)) + (["Pluvicto-Treated"] * len(treated_vals)),
-                "value": np.concatenate([untreated_vals, treated_vals]),
-            }
-        )
-        ylabel = _crpc_ra_feature_y_label(feature_name, predicted=False)
-        maybe(
-            _plot_crpc_ra_group_violin,
-            overwrite,
-            group_rows,
-            os.path.join(truth_only_out, analysis_safe_name(feature_name)),
-            title=f"CRPC-RA RNA-Seq — {feature_name}: untreated vs Pluvicto-overlap",
-            y_label=ylabel,
-        )
-    if truth_feature_rows:
-        pd.DataFrame(truth_feature_rows).to_csv(
-            os.path.join(truth_only_out, "truth_rna_seq_stats.tsv"),
-            sep="\t",
-            index=False,
-        )
-
-    death_pred_wide = overlap_death_bundle.get("pred_wide")
-    if death_pred_wide is None or death_pred_wide.empty:
-        print("    [skip] CRPC-RA paired C1-death: no CRPC-RA death prediction matrix available")
-        return
-    reference_pred_wide = (
-        all_crpc_ra_pred_wide
-        if all_crpc_ra_pred_wide is not None and not all_crpc_ra_pred_wide.empty
-        else death_pred_wide
-    )
-    reference_subtype_table = (
-        all_crpc_ra_subtypes_df
-        if all_crpc_ra_subtypes_df is not None and not all_crpc_ra_subtypes_df.empty
-        else death_subtype_table
-    )
+    death_pred_wide = overlap_pred_wide
     predicted_death_samples = pd.Index(death_pred_wide.columns)
     if death_subtype_table is not None:
         predicted_death_samples = predicted_death_samples.union(pd.Index(death_subtype_table.index.astype(str)))
@@ -2009,382 +1526,115 @@ def run_crpc_ra_pluvicto_vs_untreated_analysis(
         "patient": pair_df.index.astype(str), "c1_sample": pair_df["c1_sample"].to_numpy(), "end_stage_sample": pair_df["death_sample"].to_numpy(),
         "delta_tfx": pair_df["delta_tfx_death_minus_c1"].to_numpy(), "delta_depth": pair_df["delta_depth_death_minus_c1"].to_numpy(),
     })
-    followed_genes = [feature for feature in _CRPC_RA_PLUVICTO_PAIRED_FEATURES if "." not in feature]
+    followed_genes = [feature for feature in _CRPC_RA_PLUVICTO_PAIRED_FEATURES if feature not in CRPC_RA_SHORTLIST_DISPLAY]
     pair_values, pair_changes, pair_influence = paired_change_tables(c1_pred, death_pred_wide, sensitivity_pairs, followed_genes)
     write_table(pair_values, Path(analysis_out) / "paired_change_values.tsv")
     write_table(pair_changes, Path(analysis_out) / "paired_change_sensitivity.tsv")
     write_table(pair_influence, Path(analysis_out) / "paired_change_leave_one_pair_out.tsv")
 
-    paired_out = ensure_dir(os.path.join(analysis_out, "paired_c1-death"))
     paired_truth_out = ensure_dir(os.path.join(analysis_out, "paired_c1-death-rna"))
     c1_samples, death_samples = pair_df["c1_sample"].tolist(), pair_df["death_sample"].tolist()
-    # Both visits, the end-stage RNA and the phenotype references are ranked over the same genes.
-    scored_tables = [
-        (c1_pred, c1_samples), (death_pred_wide, death_samples), (full_truth_wide, death_samples),
-        (reference_pred_wide, list(reference_pred_wide.columns)),
-    ]
+    # Both visits and the end-stage RNA are ranked over the same genes.
+    scored_tables = [(c1_pred, c1_samples), (death_pred_wide, death_samples), (full_truth_wide, death_samples)]
     paired_universe = ranking_universe(*[table[_available_samples(table, names)] for table, names in scored_tables if _available_samples(table, names)])
     c1_scores = _shortlist_enrichment(c1_pred, c1_samples, paired_universe)
     death_scores = _shortlist_enrichment(death_pred_wide, death_samples, paired_universe)
     death_truth_scores = _shortlist_enrichment(full_truth_wide, death_samples, paired_universe)
-    pure_nepc_samples: List[str] = []
-    pure_arpc_samples: List[str] = []
-    if reference_subtype_table is not None and "subtype" in reference_subtype_table.columns:
-        pure_nepc_samples = [
-            str(sample_name)
-            for sample_name in reference_subtype_table.index
-            if str(sample_name) in reference_pred_wide.columns
-            and str(reference_subtype_table.loc[sample_name, "subtype"]).strip().upper() == "NEPC"
-        ]
-        pure_arpc_samples = [
-            str(sample_name)
-            for sample_name in reference_subtype_table.index
-            if str(sample_name) in reference_pred_wide.columns
-            and str(reference_subtype_table.loc[sample_name, "subtype"]).strip().upper() == "ARPC"
-        ]
-    nepc_scores = _shortlist_enrichment(reference_pred_wide, pure_nepc_samples, paired_universe)
-    arpc_scores = _shortlist_enrichment(reference_pred_wide, pure_arpc_samples, paired_universe)
-    paired_value_rows: List[Dict[str, Any]] = []
-    paired_summary_rows: List[Dict[str, Any]] = []
-    paired_truth_value_rows: List[Dict[str, Any]] = []
-    paired_truth_wide_rows: List[Dict[str, Any]] = []
-    paired_truth_summary_rows: List[Dict[str, Any]] = []
-    paired_feature_set = set(_CRPC_RA_PLUVICTO_PAIRED_FEATURES)
-    paired_truth_feature_set = set(_CRPC_RA_PLUVICTO_PAIRED_RNA_FEATURES)
-    all_paired_feature_names = dedupe_names_preserve_order(
-        [*_CRPC_RA_PLUVICTO_PAIRED_FEATURES, *_CRPC_RA_PLUVICTO_PAIRED_RNA_FEATURES]
-    )
-    for feature_name in all_paired_feature_names:
-        display_feature_name = _crpc_ra_feature_display_name(feature_name)
-        c1_series = _extract_expression_or_score_series(
-            c1_pred,
-            c1_scores,
-            feature_name,
-            pair_df["c1_sample"].tolist(),
-        )
-        death_series = _extract_expression_or_score_series(
-            death_pred_wide,
-            death_scores,
-            feature_name,
-            pair_df["death_sample"].tolist(),
-        )
-        death_truth_series = _extract_expression_or_score_series(
-            full_truth_wide,
-            death_truth_scores,
-            feature_name,
-            pair_df["death_sample"].tolist(),
-        )
-        feature_rows: List[Dict[str, Any]] = []
-        feature_truth_wide_rows: List[Dict[str, Any]] = []
-        for patient_id, row in pair_df.iterrows():
-            c1_value = float(pd.to_numeric(pd.Series([c1_series.get(str(row["c1_sample"]), np.nan)]), errors="coerce").iloc[0])
-            death_value = float(pd.to_numeric(pd.Series([death_series.get(str(row["death_sample"]), np.nan)]), errors="coerce").iloc[0])
-            death_truth_value = float(pd.to_numeric(pd.Series([death_truth_series.get(str(row["death_sample"]), np.nan)]), errors="coerce").iloc[0])
-            if not np.isfinite(c1_value) or not np.isfinite(death_value):
-                continue
-            feature_rows.extend(
-                [
-                    {
-                        "feature": feature_name,
-                        "patient_id": patient_id,
-                        "visit": "C1",
-                        "sample": str(row["c1_sample"]),
-                        "value": c1_value,
-                    },
-                    {
-                        "feature": feature_name,
-                        "patient_id": patient_id,
-                        "visit": "Death",
-                        "sample": str(row["death_sample"]),
-                        "value": death_value,
-                    },
-                ]
+    value_columns = ["c1_prediction", "pt_prediction", "pt_rna"]
+    wide_tables: List[pd.DataFrame] = []
+    summary_rows: List[Dict[str, Any]] = []
+    for feature_name in _CRPC_RA_PLUVICTO_PAIRED_FEATURES:
+        series = [
+            _extract_expression_or_score_series(table, scores, feature_name, samples).reindex([str(sample) for sample in samples]).to_numpy(dtype=float)
+            for table, scores, samples in (
+                (c1_pred, c1_scores, c1_samples), (death_pred_wide, death_scores, death_samples), (full_truth_wide, death_truth_scores, death_samples),
             )
-            if np.isfinite(death_truth_value):
-                paired_truth_value_rows.extend(
-                    [
-                        {
-                            "feature": feature_name,
-                            "patient_id": patient_id,
-                            "group": "C1 prediction",
-                            "sample": str(row["c1_sample"]),
-                            "value": c1_value,
-                        },
-                        {
-                            "feature": feature_name,
-                            "patient_id": patient_id,
-                            "group": "PT prediction",
-                            "sample": str(row["death_sample"]),
-                            "value": death_value,
-                        },
-                        {
-                            "feature": feature_name,
-                            "patient_id": patient_id,
-                            "group": "PT RNA",
-                            "sample": str(row["death_sample"]),
-                            "value": death_truth_value,
-                        },
-                    ]
-                )
-                feature_truth_wide_rows.append(
-                    {
-                        "feature": feature_name,
-                        "patient_id": patient_id,
-                        "c1_sample": str(row["c1_sample"]),
-                        "pt_sample": str(row["death_sample"]),
-                        "c1_prediction": c1_value,
-                        "pt_prediction": death_value,
-                        "pt_rna": death_truth_value,
-                    }
-                )
-        if not feature_rows:
+        ]
+        triplets = pd.DataFrame({
+            "feature": feature_name, "patient_id": pair_df.index.astype(str), "c1_sample": c1_samples, "pt_sample": death_samples,
+            **dict(zip(value_columns, series)),
+        })
+        # A panel shows the patients with both predictions and end-stage tumor RNA.
+        triplets = triplets.loc[np.isfinite(triplets[value_columns].to_numpy()).all(axis=1)].reset_index(drop=True)
+        if triplets.empty:
             continue
-        feature_df = pd.DataFrame(feature_rows)
-        wide_feature = feature_df.pivot_table(index="patient_id", columns="visit", values="value", aggfunc="first")
-        predicted_ylabel = _crpc_ra_feature_y_label(feature_name, predicted=True)
-        truth_comparison_ylabel = _crpc_ra_feature_y_label(feature_name, predicted=False)
-        if feature_name in paired_feature_set:
-            paired_value_rows.extend(feature_rows)
-        if feature_name in paired_feature_set and {"C1", "Death"}.issubset(wide_feature.columns):
-            deltas = pd.to_numeric(wide_feature["Death"], errors="coerce") - pd.to_numeric(wide_feature["C1"], errors="coerce")
-            c1_values = wide_feature["C1"].astype(float).values
-            death_values = wide_feature["Death"].astype(float).values
-            paired_summary_rows.append(
-                {
-                    "feature": feature_name,
-                    "n_pairs": int(len(wide_feature)),
-                    "median_c1": float(np.median(wide_feature["C1"].astype(float).values)),
-                    "median_death": float(np.median(wide_feature["Death"].astype(float).values)),
-                    "median_delta_death_minus_c1": float(np.median(deltas.values.astype(float))),
-                    "mean_delta_death_minus_c1": float(np.mean(deltas.values.astype(float))),
-                    "wilcoxon_p_death_vs_c1": exact_paired_wilcoxon_pvalue(c1_values, death_values),
-                }
-            )
-        if feature_name in paired_feature_set:
-            maybe(
-                _plot_crpc_ra_paired_violin,
-                overwrite,
-                feature_df,
-                os.path.join(paired_out, analysis_safe_name(feature_name)),
-                title=f"CRPC-RA / Pluvicto paired C1 vs PT — {display_feature_name}",
-                y_label=predicted_ylabel,
-            )
-            if pure_nepc_samples and pure_arpc_samples:
-                nepc_series = _extract_expression_or_score_series(
-                    reference_pred_wide,
-                    nepc_scores if not nepc_scores.empty else None,
-                    feature_name,
-                    pure_nepc_samples,
-                )
-                arpc_series = _extract_expression_or_score_series(
-                    reference_pred_wide,
-                    arpc_scores if not arpc_scores.empty else None,
-                    feature_name,
-                    pure_arpc_samples,
-                )
-                if "sample" in feature_df.columns:
-                    c1_pt_samples = set(feature_df["sample"].astype(str).tolist())
-                    arpc_series = arpc_series.loc[~arpc_series.index.astype(str).isin(c1_pt_samples)]
-                if not nepc_series.empty and not arpc_series.empty:
-                    maybe(
-                        _plot_crpc_ra_paired_with_arpc_nepc_box,
-                        overwrite,
-                        feature_df,
-                        arpc_series,
-                        nepc_series,
-                        os.path.join(paired_out, f"{analysis_safe_name(feature_name)}_pure_arpc_nepc"),
-                        title=f"CRPC-RA / Pluvicto paired C1 vs PT + ARPC + NEPC — {display_feature_name}",
-                        y_label=predicted_ylabel,
-                    )
-        if feature_name in paired_truth_feature_set and feature_truth_wide_rows:
-            feature_truth_wide_df = pd.DataFrame(feature_truth_wide_rows)
-            c1_prediction_values = feature_truth_wide_df["c1_prediction"].to_numpy(dtype=float)
-            pt_prediction_values = feature_truth_wide_df["pt_prediction"].to_numpy(dtype=float)
-            pt_rna_values = feature_truth_wide_df["pt_rna"].to_numpy(dtype=float)
-            paired_truth_wide_rows.extend(feature_truth_wide_rows)
-            paired_truth_summary_rows.append(
-                {
-                    "feature": feature_name,
-                    "n_triplets": int(len(feature_truth_wide_df)),
-                    "median_c1_prediction": float(np.median(feature_truth_wide_df["c1_prediction"].astype(float).values)),
-                    "median_pt_prediction": float(np.median(feature_truth_wide_df["pt_prediction"].astype(float).values)),
-                    "median_pt_rna": float(np.median(feature_truth_wide_df["pt_rna"].astype(float).values)),
-                    "median_delta_pt_prediction_minus_c1": float(
-                        np.median(
-                            (feature_truth_wide_df["pt_prediction"] - feature_truth_wide_df["c1_prediction"]).astype(float).values
-                        )
-                    ),
-                    "median_delta_pt_prediction_minus_rna": float(
-                        np.median(
-                            (feature_truth_wide_df["pt_prediction"] - feature_truth_wide_df["pt_rna"]).astype(float).values
-                        )
-                    ),
-                    "mean_delta_pt_prediction_minus_rna": float(
-                        np.mean(
-                            (feature_truth_wide_df["pt_prediction"] - feature_truth_wide_df["pt_rna"]).astype(float).values
-                        )
-                    ),
-                    "wilcoxon_p_pt_prediction_vs_c1": exact_paired_wilcoxon_pvalue(
-                        c1_prediction_values, pt_prediction_values
-                    ),
-                    "wilcoxon_p_pt_rna_vs_pt_prediction": exact_paired_wilcoxon_pvalue(
-                        pt_prediction_values, pt_rna_values
-                    ),
-                    "wilcoxon_p_pt_rna_vs_c1": exact_paired_wilcoxon_pvalue(
-                        c1_prediction_values, pt_rna_values
-                    ),
-                }
-            )
-            maybe(
-                _plot_crpc_ra_paired_with_reference_box,
-                overwrite,
-                feature_df,
-                feature_truth_wide_df.set_index("patient_id")["pt_rna"],
-                os.path.join(paired_truth_out, analysis_safe_name(feature_name)),
-                title=f"CRPC-RA / Pluvicto paired C1 vs PT + matched PT-RNA — {display_feature_name}",
-                y_label=truth_comparison_ylabel,
-                reference_label="PT-RNA",
-                reference_annotation_label="PT-RNA",
-                reference_color="#F97C00",
-            )
-    if paired_value_rows:
-        pd.DataFrame(paired_value_rows).to_csv(
-            os.path.join(paired_out, "paired_feature_values.tsv"),
-            sep="\t",
-            index=False,
+        shown = triplets[value_columns]
+        if feature_name in CRPC_RA_SHORTLIST_DISPLAY:
+            # A signature is drawn as the z-score of its enrichment score against one reference shared
+            # by the three groups (every value in the panel), so their differences are kept.
+            pooled = shown.to_numpy().ravel()
+            shown = (shown - pooled.mean()) / pooled.std(ddof=1)
+            triplets[[f"{column}_zscore" for column in value_columns]] = shown.to_numpy()
+        wide_tables.append(triplets)
+        c1_values, pt_values, rna_values = (triplets[column].to_numpy(dtype=float) for column in value_columns)
+        summary_rows.append({
+            "feature": feature_name, "n_triplets": len(triplets),
+            "median_c1_prediction": float(np.median(c1_values)), "median_pt_prediction": float(np.median(pt_values)),
+            "median_pt_rna": float(np.median(rna_values)),
+            "median_delta_pt_prediction_minus_c1": float(np.median(pt_values - c1_values)),
+            "median_delta_pt_prediction_minus_rna": float(np.median(pt_values - rna_values)),
+            "mean_delta_pt_prediction_minus_rna": float(np.mean(pt_values - rna_values)),
+            "wilcoxon_p_pt_prediction_vs_c1": exact_paired_wilcoxon_pvalue(c1_values, pt_values),
+            "wilcoxon_p_pt_rna_vs_pt_prediction": exact_paired_wilcoxon_pvalue(pt_values, rna_values),
+            "wilcoxon_p_pt_rna_vs_c1": exact_paired_wilcoxon_pvalue(c1_values, rna_values),
+        })
+        visits = pd.DataFrame({
+            "patient_id": np.tile(triplets["patient_id"].to_numpy(), 2), "visit": np.repeat(["C1", "Death"], len(triplets)),
+            "value": np.concatenate([shown["c1_prediction"].to_numpy(), shown["pt_prediction"].to_numpy()]),
+        })
+        maybe(
+            _plot_crpc_ra_paired_with_reference_box,
+            overwrite,
+            visits,
+            pd.Series(shown["pt_rna"].to_numpy(), index=triplets["patient_id"].to_numpy()),
+            os.path.join(paired_truth_out, analysis_safe_name(feature_name)),
+            title=f"CRPC-RA / Pluvicto paired C1 vs PT + matched PT-RNA — {_crpc_ra_feature_display_name(feature_name)}",
+            y_label=_crpc_ra_feature_y_label(feature_name),
+            reference_label="PT-RNA",
+            reference_annotation_label="PT-RNA",
+            reference_color="#F97C00",
         )
-    if paired_summary_rows:
-        paired_summary_df = pd.DataFrame(paired_summary_rows)
-        paired_summary_df["wilcoxon_q_death_vs_c1"] = benjamini_hochberg(
-            paired_summary_df["wilcoxon_p_death_vs_c1"]
-        )
-        paired_summary_df.to_csv(
-            os.path.join(paired_out, "paired_feature_summary.tsv"),
-            sep="\t",
-            index=False,
-        )
-    if paired_truth_value_rows:
-        pd.DataFrame(paired_truth_value_rows).to_csv(
-            os.path.join(paired_truth_out, "paired_feature_values.tsv"),
-            sep="\t",
-            index=False,
-        )
-    if paired_truth_wide_rows:
-        pd.DataFrame(paired_truth_wide_rows).to_csv(
-            os.path.join(paired_truth_out, "paired_feature_values_wide.tsv"),
-            sep="\t",
-            index=False,
-        )
-    if paired_truth_summary_rows:
-        paired_truth_summary_df = pd.DataFrame(paired_truth_summary_rows)
-        for contrast_name in (
-            "pt_prediction_vs_c1",
-            "pt_rna_vs_pt_prediction",
-            "pt_rna_vs_c1",
-        ):
-            paired_truth_summary_df[f"wilcoxon_q_{contrast_name}"] = benjamini_hochberg(
-                paired_truth_summary_df[f"wilcoxon_p_{contrast_name}"]
-            )
-        paired_truth_summary_df.to_csv(
-            os.path.join(paired_truth_out, "paired_feature_summary.tsv"),
-            sep="\t",
-            index=False,
-        )
+    if wide_tables:
+        # Statistics are those of the raw values; z-scores of the signatures are exported for the panels.
+        wide = pd.concat(wide_tables, ignore_index=True)
+        wide.to_csv(os.path.join(paired_truth_out, "paired_feature_values_wide.tsv"), sep="\t", index=False)
+        long = wide.melt(id_vars=["feature", "patient_id"], value_vars=value_columns, var_name="group", value_name="value")
+        long["group"] = long["group"].map({"c1_prediction": "C1 prediction", "pt_prediction": "PT prediction", "pt_rna": "PT RNA"})
+        long.to_csv(os.path.join(paired_truth_out, "paired_feature_values.tsv"), sep="\t", index=False)
+        summary = pd.DataFrame(summary_rows)
+        for contrast_name in ("pt_prediction_vs_c1", "pt_rna_vs_pt_prediction", "pt_rna_vs_c1"):
+            summary[f"wilcoxon_q_{contrast_name}"] = benjamini_hochberg(summary[f"wilcoxon_p_{contrast_name}"])
+        summary.to_csv(os.path.join(paired_truth_out, "paired_feature_summary.tsv"), sep="\t", index=False)
 
-    pharmacodynamics_out = ensure_dir(os.path.join(analysis_out, "Pluvicto_pharmacodynamics"))
-    death_pair_bundle = filter_prediction_bundle_to_samples(overlap_death_bundle, pair_df["death_sample"].tolist())
-    c1_pair_bundle = filter_prediction_bundle_to_samples(c1_bundle, pair_df["c1_sample"].tolist())
+    # Paired differential expression: every pair with both cfDNA libraries, whether or not it has tumor RNA.
+    variants_out = ensure_dir(os.path.join(analysis_out, "Pluvicto_pharmacodynamics", "paired_variants"))
+    complete = pair_df.loc[pair_df["c1_sample"].isin(c1_pred.columns) & pair_df["death_sample"].isin(death_pred_wide.columns)]
+    c1_samples, death_samples = complete["c1_sample"].tolist(), complete["death_sample"].tolist()
+    death_pair_bundle = filter_prediction_bundle_to_samples(overlap_death_bundle, death_samples)
+    c1_pair_bundle = filter_prediction_bundle_to_samples(c1_bundle, c1_samples)
     combined_bundle = concatenate_prediction_bundles_by_columns(c1_pair_bundle, death_pair_bundle)
     combined_pred = combined_bundle.get("pred_wide")
     if combined_pred is None or combined_pred.empty:
         print("    [skip] CRPC-RA Pluvicto pharmacodynamics: no combined paired prediction matrix available")
         return
-
-    combined_rows: List[Dict[str, Any]] = []
-    for patient_id, row in pair_df.iterrows():
-        combined_rows.extend(
-            [
-                {
-                    "sample": str(row["c1_sample"]),
-                    "patient_id": patient_id,
-                    "visit": "C1",
-                    "subtype": "C1",
-                    "tfx": row.get("c1_tfx", np.nan),
-                    "depth": row.get("c1_depth", np.nan),
-                },
-                {
-                    "sample": str(row["death_sample"]),
-                    "patient_id": patient_id,
-                    "visit": "Death",
-                    "subtype": "Death",
-                    "tfx": row.get("death_tfx", np.nan),
-                    "depth": row.get("death_depth", np.nan),
-                },
-            ]
-        )
-    combined_meta = pd.DataFrame(combined_rows).set_index("sample")
-    combined_meta.to_csv(os.path.join(pharmacodynamics_out, "paired_sample_metadata.tsv"), sep="\t")
-    # Both time points of every patient are kept and the patient is a blocking
-    # term, so Death-C1 is a within-patient contrast. The group-only fit that
-    # produced the submitted panel is rerun beside it to show what changes.
-    run_weighted_limma_suite(
-        combined_pred,
-        combined_meta[["subtype", "patient_id"]],
-        pharmacodynamics_out,
-        overwrite,
-        bundle=combined_bundle,
-        contrast="Death-C1",
-        block_column="patient_id",
-    )
-    submitted_out = ensure_dir(os.path.join(pharmacodynamics_out, "group_only_design_as_submitted"))
-    run_weighted_limma_suite(
-        combined_pred,
-        combined_meta[["subtype"]],
-        submitted_out,
-        overwrite,
-        bundle=combined_bundle,
-        contrast="Death-C1",
-    )
-    compare_limma_designs(pharmacodynamics_out, submitted_out, contrast="Death-C1")
+    combined_meta = pd.DataFrame({
+        "sample": [*c1_samples, *death_samples], "patient_id": [*complete.index.astype(str)] * 2,
+        "visit": ["C1"] * len(complete) + ["Death"] * len(complete), "subtype": ["C1"] * len(complete) + ["Death"] * len(complete),
+        "tfx": [*complete["c1_tfx"], *complete["death_tfx"]], "depth": [*complete["c1_depth"], *complete["death_depth"]],
+    }).set_index("sample")
+    if set(combined_meta.index) != set(combined_pred.columns) or combined_meta.index.has_duplicates:
+        raise ValueError("The paired sample table and the paired prediction matrix do not hold the same samples.")
     # Tumor RNA of treated against untreated end-stage patients shares the treatment contrast with the
     # pairs and none of their collection differences, so it is the reference for the direction of change.
     tissue_change = None
     if treated_truth_samples and untreated_truth_samples:
-        tissue_change = (
-            full_truth_wide[treated_truth_samples].mean(axis=1) - full_truth_wide[untreated_truth_samples].mean(axis=1)
-        )
+        tissue_change = full_truth_wide[treated_truth_samples].mean(axis=1) - full_truth_wide[untreated_truth_samples].mean(axis=1)
+        pd.DataFrame({
+            "sample": untreated_truth_samples + treated_truth_samples,
+            "group": ["Untreated"] * len(untreated_truth_samples) + ["Pluvicto-Treated"] * len(treated_truth_samples),
+        }).to_csv(os.path.join(variants_out, "tissue_direction_sample_groups.tsv"), sep="\t", index=False)
     run_paired_variants(
-        combined_pred, combined_meta, os.path.join(pharmacodynamics_out, "paired_variants"),
+        combined_pred, combined_meta, variants_out,
         contrast="Death-C1", block_column="patient_id", weights=precision_weights(combined_bundle),
         covariates=("tfx", "depth"), tissue_change=tissue_change, cache_dir=results_root() / "cache",
     )
-    for gene_set_label, gene_set_name in (
-        ("CancerSurfaceome", "CancerSurfaceome"),
-        ("DruggableGenome_Tier1", "DruggableGenome_Tier1"),
-    ):
-        if not gene_list_available(gene_set_name):
-            print(f"    [skip] CRPC-RA Pluvicto pharmacodynamics {gene_set_label}: gene list unavailable")
-            continue
-        gene_set_genes = get_gene_list(gene_set_name)
-        gene_set_overlap = [
-            gene_name
-            for gene_name in dedupe_names_preserve_order(gene_set_genes)
-            if gene_name in combined_pred.index
-        ]
-        print(
-            f"    CRPC-RA Pluvicto pharmacodynamics {gene_set_label}: "
-            f"{len(gene_set_overlap)}/{len(gene_set_genes)} genes overlap predictions"
-        )
-        if not gene_set_overlap:
-            print(f"    [skip] CRPC-RA Pluvicto pharmacodynamics {gene_set_label}: no overlapping genes")
-            continue
-        gene_set_out = ensure_dir(os.path.join(pharmacodynamics_out, f"limma_{gene_set_label}"))
-        run_weighted_limma_suite(
-            combined_pred.loc[gene_set_overlap].copy(),
-            combined_meta[["subtype", "patient_id"]],
-            gene_set_out,
-            overwrite,
-            bundle=filter_prediction_bundle_to_genes(combined_bundle, gene_set_overlap),
-            contrast="Death-C1",
-            block_column="patient_id",
-        )

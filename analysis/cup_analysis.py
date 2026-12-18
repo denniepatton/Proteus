@@ -30,13 +30,9 @@ from analysis.analysis_utils import (
     get_gene_list,
     load_holdout_predictions_proteus_full,
     load_truth,
-    MDN_DRAW_SEED,
     sample_level_metrics,
 )
-from analysis.program_scores import (
-    MDN_TABLE_KEYS, PROGRAM_SCORE_LABELS, SHORTLIST_MIN_SIZE, floor_sensitivity, program_members, ranking_universe, score_expression,
-    score_predictions, write_score_tables,
-)
+from analysis.program_scores import SHORTLIST_MIN_SIZE, program_members, ranking_universe, score_expression, write_score_tables, zscore_rows
 from analysis import estimands as est
 from analysis.common import RunSettings
 from analysis.ihc import ihc_heatmap
@@ -167,8 +163,8 @@ def _rna_column(row: pd.Series, sample_id: str, truth_columns: pd.Index) -> str 
     return found[0] if found else None
 
 
-def _load_inputs(out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Predictions, AOR, mixture parameters, matched RNA truth, patient mapping and markers, joined on the keys actually present.
+def _load_inputs(out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Predictions, AOR, matched RNA truth, patient mapping and markers, joined on the keys actually present.
 
     The populations are derived, never asserted: every identifier seen in the
     reference table, the predictions or the marker table is listed in
@@ -272,7 +268,7 @@ def _load_inputs(out_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict, pd.Da
     if single["gene_symbols"].isna().any() or single["gene_symbols"].str.contains(";").any():
         raise ValueError("CUP single_gene marker rows must map to exactly one named gene")
     _require_unique(single, ["cup_id", "gene_symbols"], "IHC patient-gene observations")
-    return prediction, aor, {key: bundle[key] for key in MDN_TABLE_KEYS}, truth, patients, markers
+    return prediction, aor, truth, patients, markers
 
 
 def _matched_expression(
@@ -342,8 +338,8 @@ def _expression_analysis(
 
 def _fixed_calls(truth: np.ndarray, aor: np.ndarray) -> dict[str, Any]:
     result = compute_onoff_confusion(
-        truth, aor, activity_odds_ratio_flat=aor,
-        lower_threshold=-est.aor_bound(), upper_threshold=est.aor_bound(),
+        # The odds ratio is itself the classifier here: active above zero, withheld within the bound.
+        truth, aor, activity_odds_ratio_flat=aor, abstain_bound=est.aor_bound(), prediction_threshold=0.0,
     )
     negatives = result["tn"] + result["fp"]
     result["specificity"] = result["tn"] / negatives if negatives > 0 else np.nan
@@ -547,7 +543,7 @@ def _program_heatmap(scores: pd.DataFrame, patients: pd.DataFrame, name: Path, t
     sns.heatmap(
         displayed, ax=ax, cmap="vlag", center=0, vmin=-3, vmax=3,
         xticklabels=True, yticklabels=True,
-        cbar_kws={"label": "Standardized expression score (s.d. of the TDS patient reference; colors saturate at +/-3)"},
+        cbar_kws={"label": "ssGSEA z-score across the displayed samples (colors saturate at +/-3)"},
     )
     ax.set_title(title + "\nExploratory phenotype programs, not tissue probabilities")
     ax.set_ylabel("")
@@ -560,8 +556,8 @@ def _program_heatmap(scores: pd.DataFrame, patients: pd.DataFrame, name: Path, t
 
 
 def _program_analysis(
-    prediction: pd.DataFrame, mdn_tables: dict, truth: pd.DataFrame,
-    patients: pd.DataFrame, programs: dict[str, list[str]], out_dir: Path, n_draws: int,
+    prediction: pd.DataFrame, truth: pd.DataFrame,
+    patients: pd.DataFrame, programs: dict[str, list[str]], out_dir: Path,
 ) -> None:
     """Program scores of every predicted sample and of the matched RNA, on one gene universe.
 
@@ -578,7 +574,7 @@ def _program_analysis(
         "n_finite_prediction_samples": np.isfinite(prediction).sum(axis=1).reindex(every_gene, fill_value=0).to_numpy(),
         "n_finite_RNA_samples": np.isfinite(truth).sum(axis=1).reindex(every_gene, fill_value=0).to_numpy(),
     }), out_dir, "program_gene_universe")
-    print(f"    CUP program scores: {len(universe):,} of {len(every_gene):,} genes ranked for predictions and RNA alike; {n_draws:,} draws")
+    print(f"    CUP program scores: {len(universe):,} of {len(every_gene):,} genes ranked for predictions and RNA alike")
     members = program_members(programs, universe, SHORTLIST_MIN_SIZE)
     membership = []
     for program, genes in programs.items():
@@ -598,23 +594,15 @@ def _program_analysis(
     _write_table(pd.DataFrame(membership), out_dir, "program_signature_audit")
     if not members:
         raise ValueError("CUP has no scorable fixed programs after shared gene filtering; see signature audit")
-    predicted = score_predictions(
-        prediction, programs, universe, SHORTLIST_MIN_SIZE, mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED,
-    )
+    predicted = score_expression(prediction, programs, universe, SHORTLIST_MIN_SIZE)
     measured = score_expression(truth, programs, universe, SHORTLIST_MIN_SIZE)
-    write_score_tables(out_dir / "ProgramScores", predicted, measured, floor_sensitivity(prediction[truth.columns], programs, universe, SHORTLIST_MIN_SIZE, truth))
-    _program_heatmap(predicted.standardized, patients, out_dir / "program_predicted_heatmap.pdf",
+    write_score_tables(out_dir / "ProgramScores", predicted, measured)
+    _program_heatmap(zscore_rows(predicted), patients, out_dir / "program_predicted_heatmap.pdf",
                      f"CUP predicted programs: all {prediction.shape[1]} predicted samples")
-    _program_heatmap(measured.standardized, patients, out_dir / "program_measured_RNA_heatmap.pdf",
+    _program_heatmap(zscore_rows(measured), patients, out_dir / "program_measured_RNA_heatmap.pdf",
                      f"CUP measured RNA programs: {truth.shape[1]} RNA-matched patients")
-    agreement = []
-    for score_name, table in predicted.tables().items():
-        if score_name not in PROGRAM_SCORE_LABELS:
-            continue
-        reference = measured.ssgsea if score_name.startswith("ssgsea") else measured.standardized
-        rows = gene_level_metrics(reference, table.loc[:, truth.columns]).rename(columns={"n": "n_patients"})
-        agreement.append(rows.rename_axis(index="program").reset_index().assign(score=score_name))
-    _write_table(pd.concat(agreement, ignore_index=True), out_dir, "program_across_patient_agreement")
+    agreement = gene_level_metrics(measured, predicted.loc[:, truth.columns]).rename(columns={"n": "n_patients"})
+    _write_table(agreement.rename_axis(index="program").reset_index(), out_dir, "program_across_patient_agreement")
 
 
 def _exact_label_permutation(labels: np.ndarray, scores: np.ndarray) -> tuple[float, float]:
@@ -714,7 +702,7 @@ def _marker_analysis(
         )
         calls = compute_onoff_confusion(
             labels.astype(float), aor_values, activity_odds_ratio_flat=aor_values,
-            lower_threshold=-est.aor_bound(), upper_threshold=est.aor_bound(), threshold=0.5,
+            abstain_bound=est.aor_bound(), threshold=0.5, prediction_threshold=0.0,
         )
         base = {
             "marker": marker, "gene": all_rows["gene_symbols"].iloc[0],
@@ -830,7 +818,7 @@ def run_cup_analysis(settings: RunSettings) -> None:
     print("\n  -- CUP: frozen TDS predictions; populations derived from the mapping keys --")
     print("    CUP ignores minimum-TFx and ambiguous-gene filtering")
     programs = {**_REFERENCE_PROGRAMS, **_EXPLORATORY_PROGRAMS}
-    prediction, aor, mdn_tables, truth, patients, markers = _load_inputs(out_dir)
+    prediction, aor, truth, patients, markers = _load_inputs(out_dir)
     _write_table(prediction, out_dir, "frozen_predicted_expression_all_predicted", index=True)
     _write_table(aor, out_dir, "frozen_AOR_all_predicted", index=True)
     expression_available = np.isfinite(prediction)
@@ -855,7 +843,7 @@ def run_cup_analysis(settings: RunSettings) -> None:
     _write_table(expression_summary, out_dir, "unannotated_expression_summary_all_predicted", index=True)
     _expression_analysis(prediction, truth, patients, out_dir)
     _activity_analysis(prediction, aor, truth, patients, out_dir)
-    _program_analysis(prediction, mdn_tables, truth, patients, programs, out_dir, settings.montecarlo_draws)
+    _program_analysis(prediction, truth, patients, programs, out_dir)
     _marker_analysis(prediction, aor, markers, patients, out_dir)
     _marker_correlations(prediction, truth, markers, out_dir)
     print(f"    CUP complete: {out_dir}")

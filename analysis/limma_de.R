@@ -17,32 +17,32 @@ run_limma_de <- function(expr_df, groups, contrast = "NEPC-ARPC", weights = NULL
         stop("one group label is required per expression column")
     }
 
-    group_factor <- factor(groups, levels = sort(unique(as.character(groups))))
-    n_groups <- nlevels(group_factor)
+    # "A-B": B is the reference level, so the group coefficient is the effect A - B itself.
+    # It is tested directly; a contrast of two group means would give an approximate
+    # standard error when observation weights make the design non-orthogonal per gene.
+    levels_of_contrast <- strsplit(contrast, "-", fixed = TRUE)[[1]]
+    if (length(levels_of_contrast) != 2 || !setequal(unique(as.character(groups)), levels_of_contrast)) {
+        stop("contrast must be 'A-B' and the samples must belong to exactly those two groups")
+    }
+    group_factor <- factor(groups, levels = rev(levels_of_contrast))
+    effect <- "effect"
 
     # Observation-level Proteus precision weights already encode uncertainty
-    # differences that track purity / TFx, so the standard fits carry no TFx
-    # covariate. `covariates` (samples x numeric columns) is for the paired
-    # sensitivity fits that ask what a contrast is once tumor fraction or depth
-    # is held equal: with patient blocks a covariate acts through its
-    # within-patient difference, and the contrast is the change at no difference.
+    # differences that track purity / TFx, so the unadjusted fits carry no TFx
+    # covariate. `covariates` (samples x numeric columns) enter the paired
+    # fits: with patient blocks a covariate acts through its within-patient
+    # difference, and the effect is the change at no difference.
     if (is.null(block)) {
-        design <- model.matrix(~ 0 + group_factor)
+        design <- model.matrix(~ group_factor)
     } else {
-        # Paired design: one coefficient per group plus one per patient beyond
-        # the first, so the group contrast is estimated within patients.
+        # Paired design: an intercept, the effect and one coefficient per patient
+        # beyond the first, so the effect is estimated within patients.
         if (length(block) != ncol(expr_matrix)) {
             stop("one block label is required per expression column")
         }
-        block_factor <- factor(block)
-        design <- model.matrix(~ 0 + group_factor + block_factor)
-        if (qr(design)$rank < ncol(design)) {
-            stop("patient-blocked design is not full rank")
-        }
-        # makeContrasts needs syntactically valid names; patient identifiers are not.
-        colnames(design)[-seq_len(n_groups)] <- paste0("block", seq_len(ncol(design) - n_groups))
+        design <- model.matrix(~ group_factor + factor(block))
     }
-    colnames(design)[seq_len(n_groups)] <- levels(group_factor)
+    colnames(design)[2] <- effect
     covariate_names <- character(0)
     if (!is.null(covariates)) {
         covariate_matrix <- as.matrix(covariates)
@@ -51,49 +51,37 @@ run_limma_de <- function(expr_df, groups, contrast = "NEPC-ARPC", weights = NULL
         }
         covariate_names <- colnames(covariate_matrix)
         design <- cbind(design, covariate_matrix)
-        if (qr(design)$rank < ncol(design)) {
-            stop("design with covariates is not full rank")
-        }
+    }
+    if (qr(design)$rank < ncol(design)) {
+        stop("design is not full rank")
     }
 
     fit <- limma::lmFit(expr_matrix, design, weights = weights_matrix)
-
-    cmat <- limma::makeContrasts(contrasts = contrast, levels = design)
-    fit2 <- limma::contrasts.fit(fit, cmat)
-    # limma-trend with robust empirical Bayes; the weighted lmFit front-end is
-    # kept and neither voom() nor treat() is invoked.
+    # limma-trend with robust empirical Bayes; the weighted lmFit front-end is kept and voom() is not invoked.
     if (is.null(treat_lfc)) {
-        fit2 <- limma::eBayes(fit2, trend = TRUE, robust = TRUE)
-        results <- limma::topTable(
-            fit2,
-            coef = colnames(cmat)[1],
-            number = Inf,
-            adjust.method = "BH",
-            sort.by = "none"
-        )
+        tested <- limma::eBayes(fit, trend = TRUE, robust = TRUE)
+        results <- limma::topTable(tested, coef = effect, number = Inf, adjust.method = "BH", sort.by = "none")
     } else {
         # TREAT tests |log2FC| > treat_lfc itself, in place of filtering on the estimated fold change afterwards.
-        fit2 <- limma::treat(fit2, lfc = treat_lfc, trend = TRUE, robust = TRUE)
-        results <- limma::topTreat(
-            fit2,
-            coef = colnames(cmat)[1],
-            number = Inf,
-            adjust.method = "BH",
-            sort.by = "none"
-        )
+        tested <- limma::treat(fit, lfc = treat_lfc, trend = TRUE, robust = TRUE)
+        results <- limma::topTreat(tested, coef = effect, number = Inf, adjust.method = "BH", sort.by = "none")
     }
-    se <- fit2$stdev.unscaled[, 1] * sqrt(fit2$s2.post)
-    results$standard_error <- se[rownames(results)]
-    results$df_total <- fit2$df.total[rownames(results)]
-    # Residual degrees of freedom show which design was fitted: 2K - 2 for K
-    # unpaired pairs of samples, K - 1 once the K patients are blocked.
-    results$df_residual <- fit$df.residual
+    # topTable keeps the gene order with sort.by = "none"; every per-gene vector below is in that order.
+    genes <- rownames(expr_matrix)
+    if (!identical(rownames(results), genes) || !identical(rownames(tested$coefficients), genes)) {
+        stop("limma results are not in the order of the expression matrix")
+    }
+    results$standard_error <- unname(tested$stdev.unscaled[, effect] * sqrt(tested$s2.post))
+    results$df_total <- as.numeric(tested$df.total)
+    # Residual degrees of freedom show which design was fitted: samples minus design columns.
+    results$df_residual <- as.numeric(fit$df.residual)
+    results$design_rank <- qr(design)$rank
     if (length(covariate_names) > 0) {
         covariate_fit <- limma::eBayes(fit, trend = TRUE, robust = TRUE)
         for (name in covariate_names) {
-            results[[paste0("coef_", name)]] <- covariate_fit$coefficients[rownames(results), name]
-            results[[paste0("t_", name)]] <- covariate_fit$t[rownames(results), name]
-            results[[paste0("P.Value_", name)]] <- covariate_fit$p.value[rownames(results), name]
+            results[[paste0("coef_", name)]] <- unname(covariate_fit$coefficients[, name])
+            results[[paste0("t_", name)]] <- unname(covariate_fit$t[, name])
+            results[[paste0("P.Value_", name)]] <- unname(covariate_fit$p.value[, name])
         }
     }
     results

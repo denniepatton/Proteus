@@ -33,7 +33,7 @@ the repository:
 
 ```bash
 pip install -e '.[train]'      # training and hyperparameter search
-pip install -e '.[analysis]'   # program scores, manuscript analyses, interpretation, tests
+pip install -e '.[analysis]'   # signature scores, manuscript analyses, interpretation, tests
 ```
 
 If you would rather start from a complete GPU environment,
@@ -212,37 +212,29 @@ shipped; `scripts/slurm/train_final.sh` produces them
 weights. The manuscript's ablation models are listed in
 [docs/model.md](docs/model.md).
 
-## Program scores
+## Signature scores
 
-Often the question is not about one gene but about a program: a signature or a
-pathway. Proteus includes a way to score a program from its predictions that
+Often the question is not about one gene but about a signature or a pathway.
+Proteus scores one from its predictions by single-sample GSEA (ssGSEA), which
 gives each sample the same score whether it is scored alone or with others.
 It needs the `analysis` extra:
 
 ```python
 import pandas as pd
-from analysis.program_scores import ranking_universe, score_expression
+from analysis.program_scores import ranking_universe, score_expression, zscore_rows
 
 predicted = pd.read_csv("results/MyCohort/predictions_tumor.tsv", sep="\t", index_col=0)
 predicted = predicted.pivot(columns="sample", values="prediction_mean")   # genes x samples
 scores = score_expression(
-    predicted, {"AR_program": ["KLK3", "KLK2", "NKX3-1", "FKBP5", "TMPRSS2"]},
+    predicted, {"AR_signature": ["KLK3", "KLK2", "NKX3-1", "FKBP5", "TMPRSS2"]},
     ranking_universe(predicted), min_size=3,
-)
-scores.standardized   # programs x samples, in s.d. of the reference patients
-scores.ssgsea         # ssGSEA enrichment score
-scores.membership     # genes listed, usable and scored per program
+)                     # signatures x samples: the ssGSEA enrichment score of each sample
+zscore_rows(scores)   # the same scores as z-scores across your samples, for plotting
 ```
 
-The standardized score compares each gene with a fixed reference population
-and averages over the program: the mean of (x − mean) / max(sd, 0.5), where
-each gene's mean and s.d. come from
-[reference/TDS_patient_expression_reference.tsv](reference/TDS_patient_expression_reference.tsv),
-the tumor RNA of 50 prostate and small-cell lung cancer patients. A score of 1
-therefore means the program sits about one standard deviation above that
-population. The ssGSEA score is the standard single-sample enrichment score.
-[analysis/README.md](analysis/README.md) gives the full definitions, including
-a version that carries the predictive uncertainty into the score.
+Use the enrichment scores themselves in tables and statistics, and the
+z-scores for display. [analysis/README.md](analysis/README.md) gives the full
+definition.
 
 ## Training and fine-tuning
 

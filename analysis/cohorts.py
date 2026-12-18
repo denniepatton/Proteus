@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 __all__ = [
-    "PROJECT_ROOT", "TDS_SPLIT_PATH", "TDS_CV_DIR", "TDS_FOLDS", "PHA_METRICS_PATH",
+    "PROJECT_ROOT", "TDS_SPLIT_PATH", "TDS_CV_DIR", "TDS_FOLDS", "XGBOOST_TRAINING_ROOT", "PHA_METRICS_PATH",
     "CRPC_RA_PLUVICTO_KEY_PATH", "WGS_DEPTH_PATH", "load_wgs_depth", "PATIENT_BENCHMARK_COHORTS", "HELD_OUT_PATIENT_COHORTS", "PDX_TRAINING_COHORTS", "PATIENT_TRAINING_COHORTS", "TUMOR_TRAINING_COHORTS", "ELIGIBILITY",
     "Condition", "Eligibility", "parse_condition", "canonical_sample_id", "patient_unit",
     "phs_parent", "load_tds_split", "training_units", "load_pha_metrics", "condition_table",
@@ -32,6 +32,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TDS_SPLIT_PATH = PROJECT_ROOT / "data" / "TDS_sample-splits.tsv"
 TDS_CV_DIR = PROJECT_ROOT / "results_training" / "proteus_tds-model"
 TDS_FOLDS = (1, 2, 3, 4, 5)
+# Where the retrained XGBoost comparators keep their study, fold predictions and model.
+XGBOOST_TRAINING_ROOT = PROJECT_ROOT / "results_training" / "tuning_runs"
 PHA_METRICS_PATH = PROJECT_ROOT / "reference" / "PHA_admixture_metrics.tsv"
 CRPC_RA_PLUVICTO_KEY_PATH = PROJECT_ROOT / "reference" / "CRPC-RA-Pluvicto_key.tsv"
 # Sequenced depth of every library, exported from data/CohortSummaries.xlsx (the source of Supplementary Table 1).
@@ -388,7 +390,7 @@ def read_comparator_training_counts() -> Dict[str, int]:
     """Training-sample counts recorded by the retrained XGBoost comparators that exist on disk."""
     counts: Dict[str, int] = {}
     for name in ("xgboost_scalars", "xgboost_full"):
-        config_path = PROJECT_ROOT / "results_training" / name / "model_config.json"
+        config_path = XGBOOST_TRAINING_ROOT / name / "model_config.json"
         if config_path.exists():
             counts[name] = int(json.loads(config_path.read_text())["n_samples"])
     return counts

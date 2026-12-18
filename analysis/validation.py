@@ -23,7 +23,6 @@ from analysis.analysis_utils import (
     load_subtypes,
     load_truth,
     mdn_activity_odds_ratio_wide,
-    MDN_DRAW_SEED,
     mdn_on_probability_wide,
     print_summary_table,
     PROJECT_ROOT,
@@ -32,9 +31,7 @@ from analysis.analysis_utils import (
     variance_group_metrics,
 )
 from analysis.cup_analysis import input_paths as cup_input_paths, run_cup_analysis
-from analysis.program_scores import (
-    SHORTLIST_MIN_SIZE, ProgramScores, concat_scores, floor_sensitivity, ranking_universe, score_expression, score_predictions, write_score_tables,
-)
+from analysis.program_scores import SHORTLIST_MIN_SIZE, ranking_universe, score_expression, write_score_tables
 from analysis.examples import run_examples as run_examples_workflow
 from analysis.pipeline_config import (
     VALIDATION_CUP_PATH,
@@ -900,12 +897,7 @@ def _run_patient_validation_cv_cohort(
     )
 
     if cohort == "CRPC-RA":
-        all_crpc_ra_pred_wide = pred_all_c
-        all_crpc_ra_subtypes_df = cohort_subtypes_df
-
-        crpc_ra_score_bundle = compute_crpc_ra_shortlist_score_bundle(
-            truth_c, pred_c, mdn_tables=mdn_tables, n_draws=args.montecarlo_draws,
-        )
+        crpc_ra_score_bundle = compute_crpc_ra_shortlist_score_bundle(truth_c, pred_c)
         run_crpc_ra_shortlist_score_scatters(
             cohort_out,
             subtypes_df=subtypes_df,
@@ -920,14 +912,10 @@ def _run_patient_validation_cv_cohort(
             overwrite=args.overwrite,
         )
         run_crpc_ra_pluvicto_vs_untreated_analysis(
-            truth_c,
-            pred_c,
             cohort_out,
             death_bundle=full_analysis_bundle,
             subtypes_df=subtypes_df,
             death_subtypes_df=cohort_subtypes_df,
-            all_crpc_ra_pred_wide=all_crpc_ra_pred_wide,
-            all_crpc_ra_subtypes_df=all_crpc_ra_subtypes_df,
             minimum_tfx=args.minimum_tfx,
             overwrite=args.overwrite,
         )
@@ -936,8 +924,6 @@ def _run_patient_validation_cv_cohort(
             pred_c,
             cohort_out,
             subtypes_df=subtypes_df,
-            mdn_tables=mdn_tables,
-            n_draws=args.montecarlo_draws,
             overwrite=args.overwrite,
         )
 
@@ -1254,34 +1240,27 @@ def _run_collected_validation(
         )
 
     shortlist_sets = load_shortlist_sets()
-    predicted_scores: Optional[ProgramScores] = None
+    predicted_scores: Optional[pd.DataFrame] = None
     if shortlist_sets:
         shortlist_out = ensure_dir(os.path.join(collected_out, "ShortlistScores"))
         scored = [
             (cd, cd["truth_wide"].columns.intersection(cd["pred_wide"].columns)) for cd in cohort_data
         ]
         scored = [(cd, samples) for cd, samples in scored if len(samples) > 0]
-        # One ranking universe for the RNA, the predicted means and the draws of every cohort, so that a
+        # One ranking universe for the RNA and the predicted means of every cohort, so that a
         # sample's score does not depend on its cohort's gene coverage (CUP lacks about 700 genes).
         universe = ranking_universe(*[table[samples] for cd, samples in scored for table in (cd["truth_wide"], cd["pred_wide"])])
         print(f"    Shortlist scores: {len(universe):,} genes ranked in every cohort")
-        truth_parts, predicted_parts = [], []
-        for cd, samples in scored:
-            truth_parts.append(score_expression(cd["truth_wide"][samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE))
-            print(f"    Shortlist scores: {cd['cohort']} ({len(samples)} samples, {args.montecarlo_draws:,} draws)")
-            predicted_parts.append(score_predictions(
-                cd["pred_wide"][samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE,
-                mdn_tables={key: cd.get(key) for key in MDN_PARAM_KEYS}, n_draws=args.montecarlo_draws, seed=MDN_DRAW_SEED,
-            ))
-        truth_scores = concat_scores(truth_parts)
-        predicted_scores = concat_scores(predicted_parts)
-        write_score_tables(
-            Path(shortlist_out), predicted_scores, truth_scores,
-            floor_sensitivity(combined_pred[truth_scores.ssgsea.columns], shortlist_sets, universe, SHORTLIST_MIN_SIZE, combined_truth[truth_scores.ssgsea.columns]),
+        truth_scores = pd.concat(
+            [score_expression(cd["truth_wide"][samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE) for cd, samples in scored], axis=1,
         )
+        predicted_scores = pd.concat(
+            [score_expression(cd["pred_wide"][samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE) for cd, samples in scored], axis=1,
+        )
+        write_score_tables(Path(shortlist_out), predicted_scores, truth_scores)
         program_score_scatters(
             truth_scores, predicted_scores, collected_subtypes, os.path.join(shortlist_out, "scatter_plots"),
-            label=label, n_draws=args.montecarlo_draws, overwrite=args.overwrite,
+            label=label, overwrite=args.overwrite,
         )
 
         if include_ne10_roc:
@@ -1333,7 +1312,7 @@ def _run_collected_validation(
 
                 return curves, pd.DataFrame(rows)
 
-            raw_curves, raw_roc_df = _build_ne10_curves(predicted_scores.ssgsea if predicted_scores is not None else None)
+            raw_curves, raw_roc_df = _build_ne10_curves(predicted_scores)
             if not raw_roc_df.empty:
                 raw_roc_df.to_csv(os.path.join(ne10_out, "ne10_roc_inputs_ssgsea.tsv"), sep="\t", index=False)
             if raw_curves:
@@ -1700,20 +1679,14 @@ def run_validation_pdx(args: argparse.Namespace) -> None:
                     score_meta["status"] = pd.Series(sample_status).reindex(common_samples)
 
                 universe = ranking_universe(combined_truth[common_samples], combined_pred[common_samples])
-                print(f"    Shortlist scores: {cohort_name} ({len(common_samples)} samples, {len(universe):,} genes, {args.montecarlo_draws:,} draws)")
+                print(f"    Shortlist scores: {cohort_name} ({len(common_samples)} samples, {len(universe):,} genes)")
                 truth_scores = score_expression(combined_truth[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE)
-                predicted_scores = score_predictions(
-                    combined_pred[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE,
-                    mdn_tables=combined_mdn_tables, n_draws=args.montecarlo_draws, seed=MDN_DRAW_SEED,
-                )
+                predicted_scores = score_expression(combined_pred[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE)
                 score_out = os.path.join(cohort_out, "ShortlistScores")
-                write_score_tables(
-                    Path(score_out), predicted_scores, truth_scores,
-                    floor_sensitivity(combined_pred[common_samples], shortlist_sets, universe, SHORTLIST_MIN_SIZE, combined_truth[common_samples]),
-                )
+                write_score_tables(Path(score_out), predicted_scores, truth_scores)
                 program_score_scatters(
                     truth_scores, predicted_scores, score_meta, os.path.join(score_out, "scatter_plots"),
-                    label=cohort_name, n_draws=args.montecarlo_draws, overwrite=args.overwrite, programs=["CCP.31"],
+                    label=cohort_name, overwrite=args.overwrite, programs=["CCP.31"],
                     color_column="subtype", legend_title="Subtype",
                 )
 

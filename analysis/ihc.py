@@ -428,12 +428,12 @@ def run_ihc_analysis(
     rho_gated_df = pd.DataFrame(rows_gated)
     rho_gated_df.to_csv(os.path.join(ihc_out, "ihc_correlations_aor_gated.tsv"),
                         sep="\t", index=False)
-    print(f"    IHC correlations: {len(rows)} proteins (ungated + |AOR|<=5-gated)")
+    print(f"    IHC correlations: {len(rows)} proteins (all samples, and without those with |AOR| <= {aor_bound():g})")
 
-    # Summary heatmaps: ungated and AOR-gated (points inside |AOR|<=5 dropped).
+    # Summary heatmaps: all samples, and with the samples inside the run's |AOR| band dropped.
     maybe(ihc_heatmap, overwrite, rho_df,
            os.path.join(ihc_out, "ihc_correlation_heatmap"),
            title=f"IHC Correlation — {cohort}")
     maybe(ihc_heatmap, overwrite, rho_gated_df,
            os.path.join(ihc_out, "ihc_correlation_heatmap_aor_gated"),
-           title=f"IHC Correlation (|AOR|>5 gated) — {cohort}")
+           title=f"IHC Correlation (|AOR| > {aor_bound():g} only) — {cohort}")

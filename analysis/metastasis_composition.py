@@ -13,10 +13,9 @@ from analysis.analysis_utils import (
     compute_gene_variance,
     ensure_dir,
     format_pval,
-    MDN_DRAW_SEED,
     MIN_CORRELATION_N,
 )
-from analysis.program_scores import SHORTLIST_MIN_SIZE, ranking_universe, score_expression, score_predictions
+from analysis.program_scores import SHORTLIST_MIN_SIZE, ranking_universe, score_expression
 from analysis.common import maybe, require_existing_path
 from analysis.crpc_ra import (
     CRPC_RA_BOOTSTRAP_RESAMPLES,
@@ -897,15 +896,15 @@ def _plot_crpc_ra_pathway_truth_scatter(pathway_df: pd.DataFrame, name: str) -> 
     ))
     fig, axes = plt.subplots(1, len(pathways), figsize=(5.5 * len(pathways), 5.2), squeeze=False)
     for axis, pathway_label in zip(axes.ravel(), pathways):
-        local_df = pathway_df[pathway_df["pathway_display"] == pathway_label].dropna(subset=["truth_score", "pred_score"]).copy()
+        local_df = pathway_df[pathway_df["pathway_display"] == pathway_label].dropna(subset=["truth_score_zscore", "pred_score_zscore"]).copy()
         if local_df.empty:
             axis.axis("off")
             continue
-        sns.scatterplot(data=local_df, x="truth_score", y="pred_score", hue="composition_class", palette=palette, ax=axis, s=70, edgecolor="black", linewidth=0.5)
+        sns.scatterplot(data=local_df, x="truth_score_zscore", y="pred_score_zscore", hue="composition_class", palette=palette, ax=axis, s=70, edgecolor="black", linewidth=0.5)
         for row in local_df.itertuples(index=False):
-            axis.text(row.truth_score, row.pred_score, row.patient_id, fontsize=6, alpha=0.75)
-        lo = float(min(local_df["truth_score"].min(), local_df["pred_score"].min()))
-        hi = float(max(local_df["truth_score"].max(), local_df["pred_score"].max()))
+            axis.text(row.truth_score_zscore, row.pred_score_zscore, row.patient_id, fontsize=6, alpha=0.75)
+        lo = float(min(local_df["truth_score_zscore"].min(), local_df["pred_score_zscore"].min()))
+        hi = float(max(local_df["truth_score_zscore"].max(), local_df["pred_score_zscore"].max()))
         axis.plot([lo, hi], [lo, hi], ls="--", lw=1.0, color="#888888")
         _, rho_stat, rho_p = generic_correlation_values(
             local_df["truth_score"].values,
@@ -915,15 +914,15 @@ def _plot_crpc_ra_pathway_truth_scatter(pathway_df: pd.DataFrame, name: str) -> 
         if np.isfinite(rho_stat):
             axis.text(0.03, 0.97, f"Spearman ρ = {rho_stat:.3f}\n{format_pval(rho_p)}", transform=axis.transAxes, ha="left", va="top", fontsize=8, bbox=dict(boxstyle="round,pad=0.25", facecolor="white", alpha=0.8))
         axis.set_title(pathway_label)
-        axis.set_xlabel("Average-met score")
-        axis.set_ylabel("Proteus score")
+        axis.set_xlabel("Measured ssGSEA z-score")
+        axis.set_ylabel("Proteus ssGSEA z-score")
         legend = axis.get_legend()
         if legend is not None:
             legend.remove()
     handles, labels = axes.ravel()[0].get_legend_handles_labels()
     if handles and labels:
         fig.legend(handles, labels, loc="upper center", ncol=min(len(labels), 4), framealpha=0.8)
-    fig.suptitle("Proteus vs Average-Met Pathway Scores", fontsize=13, fontweight="bold")
+    fig.suptitle("Proteus vs Measured Signature Scores", fontsize=13, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     fig.savefig(f"{name}.pdf", bbox_inches="tight")
     plt.close(fig)
@@ -1023,8 +1022,6 @@ def run_crpc_ra_metastasis_composition_analysis(
     cohort_out: str,
     *,
     subtypes_df: Optional[pd.DataFrame],
-    mdn_tables: Optional[Dict[str, Any]] = None,
-    n_draws: int,
     overwrite: bool,
 ) -> None:
     analysis_out = ensure_dir(os.path.join(cohort_out, CRPC_RA_METS_ANALYSIS_DIRNAME))
@@ -1098,16 +1095,10 @@ def run_crpc_ra_metastasis_composition_analysis(
         for set_name, gene_list in shortlist_sets.items()
     }
 
-    # Blood RNA label, predictions, their draws and every metastasis are ranked over the same genes.
+    # The RNA label, the predictions and every metastasis are ranked over the same genes.
     score_universe = ranking_universe(truth_aligned, pred_aligned, met_expr)
-    truth_program_scores = score_expression(truth_aligned, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE)
-    pred_program_scores = score_predictions(
-        pred_aligned, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE, mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED,
-    )
-    truth_shortlist_scores, pred_shortlist_scores = truth_program_scores.ssgsea, pred_program_scores.ssgsea
-    pred_shortlist_scores_median = (
-        pred_program_scores.ssgsea_mc_median if pred_program_scores.ssgsea_mc_median is not None else pd.DataFrame()
-    )
+    truth_shortlist_scores = score_expression(truth_aligned, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE)
+    pred_shortlist_scores = score_expression(pred_aligned, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE)
 
     patient_rows: List[Dict[str, Any]] = []
     gene_rows_parts: List[pd.DataFrame] = []
@@ -1165,8 +1156,7 @@ def run_crpc_ra_metastasis_composition_analysis(
         )
 
         if shortlist_sets and not truth_shortlist_scores.empty and not pred_shortlist_scores.empty and sample_name in truth_shortlist_scores.columns and sample_name in pred_shortlist_scores.columns:
-            patient_met_program_scores = score_expression(patient_met_expr, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE)
-            patient_met_scores = patient_met_program_scores.ssgsea
+            patient_met_scores = score_expression(patient_met_expr, shortlist_sets, score_universe, SHORTLIST_MIN_SIZE)
             if not patient_met_scores.empty:
                 for pathway_name in patient_met_scores.index.intersection(truth_shortlist_scores.index).intersection(pred_shortlist_scores.index):
                     display_name = CRPC_RA_SHORTLIST_DISPLAY.get(pathway_name, pathway_name)
@@ -1175,32 +1165,18 @@ def run_crpc_ra_metastasis_composition_analysis(
                     truth_score = pd.to_numeric(pd.Series([truth_shortlist_scores.loc[pathway_name, sample_name]]), errors="coerce").iloc[0]
                     if not np.isfinite(pred_score) or not np.isfinite(truth_score):
                         continue
-                    pred_score_median = np.nan
-                    if (
-                        not pred_shortlist_scores_median.empty
-                        and pathway_name in pred_shortlist_scores_median.index
-                        and sample_name in pred_shortlist_scores_median.columns
-                    ):
-                        pred_score_median = pd.to_numeric(
-                            pd.Series([pred_shortlist_scores_median.loc[pathway_name, sample_name]]),
-                            errors="coerce",
-                        ).iloc[0]
                     path_row: Dict[str, Any] = {
                         "patient_id": patient_id,
                         "sample": sample_name,
                         "pathway": pathway_name,
                         "pathway_display": display_name,
                         "pred_score": float(pred_score),
-                        "pred_score_mcmedian": float(pred_score_median) if np.isfinite(pred_score_median) else np.nan,
                         "truth_score": float(truth_score),
                         "signed_residual": float(pred_score - truth_score),
                         "abs_residual": float(abs(pred_score - truth_score)),
                         "met_score_mean": float(met_score_values.mean()),
                         "met_score_sd": float(met_score_values.std(ddof=0)),
                         "met_score_range": float(met_score_values.max() - met_score_values.min()),
-                        "pred_score_standardized": float(pred_program_scores.standardized.loc[pathway_name, sample_name]),
-                        "truth_score_standardized": float(truth_program_scores.standardized.loc[pathway_name, sample_name]),
-                        "met_score_standardized_mean": float(patient_met_program_scores.standardized.loc[pathway_name].mean()),
                     }
                     if patient_id in sampling_meta.index:
                         path_row.update(sampling_meta.loc[patient_id].to_dict())
@@ -1215,6 +1191,12 @@ def run_crpc_ra_metastasis_composition_analysis(
     gene_rows_df = pd.concat(gene_rows_parts, ignore_index=True)
     comparator_df = pd.DataFrame.from_records(comparator_rows)
     pathway_df = pd.DataFrame.from_records(pathway_rows)
+    if not pathway_df.empty:
+        # The matched scatter shows each axis as z-scores across its plotted patients; residuals and
+        # every statistic stay on the raw enrichment scores.
+        by_pathway = pathway_df.groupby("pathway")
+        for column in ("truth_score", "pred_score"):
+            pathway_df[f"{column}_zscore"] = by_pathway[column].transform(lambda values: (values - values.mean()) / values.std(ddof=1))
 
     if not pathway_df.empty:
         patient_summary = patient_summary.merge(

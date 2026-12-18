@@ -42,7 +42,6 @@ __all__ = [
     'gene_list_available',
     'GENE_SET_BREAKS',
     'generate_null_predictions',
-    'MDN_DRAW_SEED',
     'get_gene_list',
     'gvw_r',
     'load_cv_predictions_proteus_full_from_paths',
@@ -51,7 +50,6 @@ __all__ = [
     'load_holdout_predictions_proteus_full',
     'load_palette',
     'load_pdx_truth_for_phs',
-    'load_pluvicto_clinical',
     'load_pluvicto_outcomes',
     'load_subtypes',
     'load_truth',
@@ -1834,19 +1832,18 @@ def compute_onoff_confusion(
     truth_flat: np.ndarray,
     pred_flat: np.ndarray,
     activity_odds_ratio_flat: Optional[np.ndarray] = None,
-    lower_threshold: Optional[float] = None,
-    upper_threshold: Optional[float] = None,
+    abstain_bound: Optional[float] = None,
     threshold: float = _ONOFF_THRESHOLD_DEFAULT,
     prediction_threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
     """On/off confusion of a prediction against truth, with optional abstention.
 
-    Truth is ON at or above ``threshold``. Without an activity odds ratio
-    every pair is called: ON where the prediction reaches ``threshold``, or
-    ``prediction_threshold`` for a score that is not on the scale of the
-    truth. With an activity odds ratio and its two thresholds, a pair is
-    called ON above ``upper_threshold``, OFF below ``lower_threshold`` and is
-    indeterminate between them.
+    Truth is ON at or above ``threshold``. A pair is called ON where the
+    prediction reaches ``prediction_threshold`` (``threshold`` when not
+    given) and OFF below it. With an activity odds ratio and
+    ``abstain_bound``, pairs with |AOR| <= bound are withheld
+    (indeterminate); the call of every retained pair is the same as without
+    abstention.
 
     Returns counts (``n_total``, ``n_truth_on``, ``n_truth_off``, ``n_on``,
     ``n_off``, ``n_indet``, ``tp``, ``fp``, ``tn``, ``fn``) and, over the
@@ -1854,10 +1851,8 @@ def compute_onoff_confusion(
     ``sensitivity`` (undefined with an empty denominator), with ``coverage``
     the called fraction. Only ``n_total`` (0) is returned when no pair is finite.
     """
-    gated = (
-        activity_odds_ratio_flat is not None and lower_threshold is not None and upper_threshold is not None
-        and np.isfinite(lower_threshold) and np.isfinite(upper_threshold)
-    )
+    if (activity_odds_ratio_flat is None) != (abstain_bound is None):
+        raise ValueError("Abstention needs both the activity odds ratio and its bound.")
     valid = np.isfinite(truth_flat) & np.isfinite(pred_flat)
     if activity_odds_ratio_flat is not None:
         valid &= np.isfinite(activity_odds_ratio_flat)
@@ -1865,12 +1860,11 @@ def compute_onoff_confusion(
     if n_total == 0:
         return {"n_total": 0}
     truth_on = truth_flat[valid] >= threshold
-    if gated:
-        odds = activity_odds_ratio_flat[valid].astype(np.float64)
-        call_on, call_off = odds > float(upper_threshold), odds < float(lower_threshold)
-    else:
-        call_on = pred_flat[valid] >= (threshold if prediction_threshold is None else prediction_threshold)
-        call_off = ~call_on
+    predicted_on = pred_flat[valid] >= (threshold if prediction_threshold is None else prediction_threshold)
+    retained = np.ones(n_total, dtype=bool)
+    if activity_odds_ratio_flat is not None:
+        retained = np.abs(activity_odds_ratio_flat[valid].astype(np.float64)) > float(abstain_bound)
+    call_on, call_off = predicted_on & retained, ~predicted_on & retained
     tp, fp = int((call_on & truth_on).sum()), int((call_on & ~truth_on).sum())
     tn, fn = int((call_off & ~truth_on).sum()), int((call_off & truth_on).sum())
     n_called = tp + fp + tn + fn
@@ -2067,22 +2061,6 @@ def load_pluvicto_outcomes() -> pd.DataFrame:
     df = df.set_index("Sample_ID")
     # Coerce NA strings to NaN for numeric columns
     for col in df.columns:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
-
-
-def load_pluvicto_clinical() -> pd.DataFrame:
-    """Load reference/CRPC-Pluvicto_baseline-clinical.csv → DataFrame indexed by Sample_ID.
-
-    Handles ``>60`` and ``N/A`` string values by coercing to NaN.
-    """
-    path = PROJECT_ROOT / "reference" / "CRPC-Pluvicto_baseline-clinical.csv"
-    df = pd.read_csv(path, na_values=["N/A", "NA", ""])
-    df = df.set_index("Sample_ID")
-    for col in df.columns:
-        df[col] = df[col].apply(
-            lambda v: np.nan if isinstance(v, str) and v.startswith(">") else v
-        )
         df[col] = pd.to_numeric(df[col], errors="coerce")
     return df
 
@@ -2317,8 +2295,6 @@ def compute_logrank_p(
 # The mixture's fixed gamma shape and label ceiling come from the model itself.
 
 
-# Seed of the expression draws behind score intervals; fixed so that reruns reproduce them.
-MDN_DRAW_SEED = 42
 
 
 def mdn_quantile_interval_wide(

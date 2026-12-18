@@ -50,7 +50,6 @@ __all__ = [
     'CROSSCOHORT_DRAW_PRIORITY',
     'DEFAULT_GOI_PC',
     'DEFAULT_GOI_SCLC',
-    'DEFAULT_MONTE_CARLO_DRAWS',
     'DOWNSTREAM_ACTIVE_DIM_THRESHOLD',
     'INACTIVE_CALL_TARGET_NPV',
     'MDN_PARAM_KEYS',
@@ -122,7 +121,6 @@ MDN_PARAM_KEYS = (
 )
 ACTIVE_CALL_TARGET_PPV = 0.90
 INACTIVE_CALL_TARGET_NPV = 0.90
-DEFAULT_MONTE_CARLO_DRAWS = 1000
 DOWNSTREAM_ACTIVE_DIM_THRESHOLD = 0.5
 CROSSCOHORT_DRAW_ORDER: Tuple[str, ...] = (
     "CRPC-RA",
@@ -232,7 +230,7 @@ def warn_substituted_input(description: str, missing: Path, stand_in: Path, note
 
 # Bumped whenever a bootstrap sub-analysis changes what it computes, so that outputs
 # of an older definition are never mistaken for current ones on resume.
-ANALYSIS_VERSION = "2026-revision-4"
+ANALYSIS_VERSION = "2026-revision-6"
 CALL_GENE_SETS = ("CancerSurfaceome", "DruggableGenome_Tier1")
 
 
@@ -244,8 +242,6 @@ class RunSettings:
     seed: int
     n_workers: int
     overwrite: bool = False
-    # Expression draws behind the Monte Carlo program scores (--montecarlo_draws).
-    montecarlo_draws: int = DEFAULT_MONTE_CARLO_DRAWS
 
     @property
     def cache_dir(self) -> Path:
@@ -261,7 +257,7 @@ def run_settings(args: argparse.Namespace) -> RunSettings:
     """Settings of the bootstrap sub-analyses for this command-line run."""
     return RunSettings(
         results_dir=results_root(), n_draws=args.bootstrap_draws, seed=args.bootstrap_seed,
-        n_workers=args.n_workers, overwrite=args.overwrite, montecarlo_draws=args.montecarlo_draws,
+        n_workers=args.n_workers, overwrite=args.overwrite,
     )
 
 
@@ -301,7 +297,7 @@ def input_fingerprint(paths: Iterable[Path], settings: RunSettings, section: str
             files.append([str(path), None, None])
     payload = {
         "section": section, "code": ANALYSIS_VERSION, "n_draws": settings.n_draws, "seed": settings.seed,
-        "montecarlo_draws": settings.montecarlo_draws, "aor_bound": aor_bound(), "files": files,
+        "aor_bound": aor_bound(), "files": files,
     }
     return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 

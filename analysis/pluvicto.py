@@ -1,4 +1,4 @@
-"""CRPC-Pluvicto: pathway scores at cycle 1, overall-survival models and clinical correlations."""
+"""CRPC-Pluvicto: signature scores at cycle 1 and their overall-survival models."""
 
 from __future__ import annotations
 
@@ -16,56 +16,38 @@ from analysis.analysis_utils import (
     compute_logrank_p,
     ensure_dir,
     extract_pluvicto_patient_id,
-    load_pluvicto_clinical,
     load_pluvicto_outcomes,
-    MDN_DRAW_SEED,
-    PROJECT_ROOT,
 )
-from analysis.program_scores import (
-    HALLMARK_MIN_SIZE, SHORTLIST_MIN_SIZE, ProgramScores, floor_sensitivity, ranking_universe, score_predictions, write_score_tables,
-)
+from analysis.program_scores import HALLMARK_MIN_SIZE, SHORTLIST_MIN_SIZE, ranking_universe, score_expression, write_score_tables
 from analysis.enrichment_utils import (
     load_gmt as _load_gmt,
 )
-from analysis.plot_utils import clinical_correlation_scatter, kaplan_meier_plot
+from analysis.plot_utils import kaplan_meier_plot
 from analysis.common import (
     analysis_safe_name,
-    warn_missing_input,
     load_filtered_subtypes_for_reference,
     maybe,
     maybe_forest_plots,
-    require_existing_path,
 )
 from analysis.differential_expression import GSEA_HALLMARK_GMT, load_shortlist_sets
 
 __all__ = [
-    'run_pluvicto_clinical_correlations',
     'score_pluvicto_programs',
     'run_pluvicto_survival',
     'select_pluvicto_baseline_samples',
 ]
 
 
-# Baseline imaging / laboratory values and ctDNA-Q. Neither table is in the
-# repository; the analyses that need them report themselves as blocked.
-_PLUVICTO_CLINICAL_PATH = PROJECT_ROOT / "reference" / "CRPC-Pluvicto_baseline-clinical.csv"
 # Hallmark pathways whose Kaplan-Meier panels are shown in the manuscript.
 _PLUVICTO_KM_PATHWAYS = ("HALLMARK_G2M_CHECKPOINT", "HALLMARK_SPERMATOGENESIS")
-_PLUVICTO_CTDNA_Q_PATH = PROJECT_ROOT / "reference" / "all_samples_TFx_ctDNAq.csv"
 
 
 # ---------------------------------------------------------------------------
-# Discovery_Patient: CRPC-Pluvicto ssGSEA + survival + clinical
+# Discovery_Patient: CRPC-Pluvicto ssGSEA + survival
 # ---------------------------------------------------------------------------
 
-def score_pluvicto_programs(
-    pred: pd.DataFrame,
-    mdn_tables: Dict[str, Any],
-    model_out: str,
-    *,
-    n_draws: int,
-) -> Tuple[ProgramScores, ProgramScores]:
-    """Hallmark and shortlist program scores of the cycle 1 predictions: (Hallmark, shortlist).
+def score_pluvicto_programs(pred: pd.DataFrame, model_out: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Hallmark and shortlist ssGSEA enrichment scores of the cycle 1 predictions: (Hallmark, shortlist).
 
     There is no RNA for this cohort, so the ranking universe is every gene
     predicted for all of its samples. Tables go to
@@ -77,57 +59,11 @@ def score_pluvicto_programs(
         ("Hallmark", _load_gmt(GSEA_HALLMARK_GMT, description="Hallmark GMT"), HALLMARK_MIN_SIZE),
         ("Shortlist", load_shortlist_sets(), SHORTLIST_MIN_SIZE),
     ):
-        print(f"    {family} scores: {len(gene_sets)} programs, {pred.shape[1]} samples, {len(universe):,} genes, {n_draws:,} draws")
-        scores = score_predictions(pred, gene_sets, universe, min_size, mdn_tables=mdn_tables, n_draws=n_draws, seed=MDN_DRAW_SEED)
-        write_score_tables(Path(model_out) / "ProgramScores" / family, scores, sensitivity=floor_sensitivity(pred, gene_sets, universe, min_size))
+        print(f"    {family} scores: {len(gene_sets)} signatures, {pred.shape[1]} samples, {len(universe):,} genes")
+        scores = score_expression(pred, gene_sets, universe, min_size)
+        write_score_tables(Path(model_out) / "ProgramScores" / family, scores)
         scored.append(scores)
     return scored[0], scored[1]
-
-
-def _load_all_samples_tfx_ctdnaq() -> pd.DataFrame:
-    """Load the all-sample TFx/ctDNA-Q reference table indexed by sample identifier."""
-    path = require_existing_path(_PLUVICTO_CTDNA_Q_PATH, description="all-sample TFx/ctDNA-Q table")
-    table = pd.read_csv(path)
-    required_columns = {"Identifier", "Sample_ID", "Cycle", "ctdna-q"}
-    missing_columns = sorted(required_columns.difference(table.columns))
-    if missing_columns:
-        raise ValueError(
-            "all_samples_TFx_ctDNAq.csv is missing required columns: "
-            + ", ".join(missing_columns)
-        )
-    duplicated = table.loc[table["Identifier"].astype(str).duplicated(), "Identifier"].astype(str).tolist()
-    if duplicated:
-        raise ValueError(
-            "all_samples_TFx_ctDNAq.csv contains duplicate Identifier values: "
-            + ", ".join(sorted(set(duplicated)))
-        )
-    table = table.copy()
-    table["Identifier"] = table["Identifier"].astype(str)
-    table["Sample_ID"] = table["Sample_ID"].astype(str)
-    table["Cycle"] = table["Cycle"].astype(str)
-    table["ctdna-q"] = pd.to_numeric(table["ctdna-q"], errors="coerce")
-    return table.set_index("Identifier", drop=False)
-
-
-def _pluvicto_ctdna_q_series(sample_names: Sequence[Any]) -> pd.Series:
-    """Return ctDNA-Q values for Pluvicto samples, preferring exact Identifier matches."""
-    ctdna_table = _load_all_samples_tfx_ctdnaq()
-    values: Dict[str, float] = {}
-    for sample_name_any in sample_names:
-        sample_name = str(sample_name_any)
-        value = np.nan
-        if sample_name in ctdna_table.index:
-            value = pd.to_numeric(pd.Series([ctdna_table.loc[sample_name, "ctdna-q"]]), errors="coerce").iloc[0]
-        else:
-            patient_id = extract_pluvicto_patient_id(sample_name)
-            fallback_rows = ctdna_table.loc[
-                (ctdna_table["Sample_ID"] == patient_id)
-                & (ctdna_table["Cycle"].str.upper() == "C1")
-            ]
-            if len(fallback_rows) == 1:
-                value = pd.to_numeric(fallback_rows["ctdna-q"], errors="coerce").iloc[0]
-        values[sample_name] = float(value) if np.isfinite(value) else np.nan
-    return pd.Series(values, dtype=float)
 
 
 def select_pluvicto_baseline_samples(
@@ -166,7 +102,6 @@ def _plot_pluvicto_significant_multivariate_kms(
     survival_out: str,
     output_stem: str,
     overwrite: bool,
-    tag: str,
     always: Sequence[str] = (),
 ) -> None:
     """Write exploratory KM plots for multivariate Pluvicto survival hits.
@@ -235,7 +170,7 @@ def _plot_pluvicto_significant_multivariate_kms(
         )
         out_path = os.path.join(
             survival_out,
-            f"km_{output_stem}_{analysis_safe_name(feature_name)}{tag}",
+            f"km_{output_stem}_{analysis_safe_name(feature_name)}",
         )
         maybe(
             kaplan_meier_plot,
@@ -247,7 +182,7 @@ def _plot_pluvicto_significant_multivariate_kms(
             out_path,
             label_lo=f"{feature_name} <= median",
             label_hi=f"{feature_name} > median",
-            title=f"Kaplan-Meier — {feature_name}{tag}",
+            title=f"Kaplan-Meier — {feature_name}",
             logrank_p=logrank_p,
         )
         denominators.append({
@@ -258,7 +193,7 @@ def _plot_pluvicto_significant_multivariate_kms(
         })
     if denominators:
         pd.DataFrame(denominators).to_csv(
-            os.path.join(survival_out, f"km_{output_stem}_denominators{tag}.tsv"), sep="\t", index=False,
+            os.path.join(survival_out, f"km_{output_stem}_denominators.tsv"), sep="\t", index=False,
         )
 
 
@@ -273,7 +208,6 @@ def _run_pluvicto_score_survival(
     pids_v: List[str],
     tfx_series_v: Optional[pd.Series],
     overwrite: bool,
-    tag: str,
     always_km: Sequence[str] = (),
 ) -> None:
     """Run Cox PH summaries and plots for one Pluvicto score family."""
@@ -299,7 +233,7 @@ def _run_pluvicto_score_survival(
     event_s = event_v.loc[matched_pids]
     cox_scores = compute_cox_univariate(time_s, event_s, covariates)
     cox_scores.to_csv(
-        os.path.join(survival_out, f"cox_{output_stem}_results{tag}.tsv"),
+        os.path.join(survival_out, f"cox_{output_stem}_results.tsv"),
         sep="\t", index=False,
     )
     _summarize_cox_ph_diagnostics(cox_scores, f"{score_label} univariate", ph_column="ph_p")
@@ -324,7 +258,7 @@ def _run_pluvicto_score_survival(
             adjust_name="TFx",
         )
         cox_scores_mv.to_csv(
-            os.path.join(survival_out, f"cox_{output_stem}_results_mv{tag}.tsv"),
+            os.path.join(survival_out, f"cox_{output_stem}_results_mv.tsv"),
             sep="\t",
             index=False,
         )
@@ -351,9 +285,9 @@ def _run_pluvicto_score_survival(
     maybe_forest_plots(
         overwrite,
         show_rows,
-        os.path.join(survival_out, f"forest_{output_stem}{tag}"),
+        os.path.join(survival_out, f"forest_{output_stem}"),
         hr_table_mv=show_rows_mv,
-        title=f"Cox PH — {score_label}{tag}",
+        title=f"Cox PH — {score_label}",
     )
     _plot_pluvicto_significant_multivariate_kms(
         cox_scores_mv,
@@ -363,7 +297,6 @@ def _run_pluvicto_score_survival(
         survival_out,
         output_stem,
         overwrite,
-        tag,
         always=always_km,
     )
 
@@ -375,7 +308,6 @@ def run_pluvicto_survival(
     model_out: str,
     overwrite: bool,
     minimum_tfx: float = 0.0,
-    tag: str = "",
 ) -> None:
     """Forest plots and KM curves for Pluvicto survival analysis."""
     outcomes = load_pluvicto_outcomes()
@@ -427,7 +359,7 @@ def run_pluvicto_survival(
             tfx_by_pid[patient_id] = float(tfx_value) if np.isfinite(tfx_value) else np.nan
         tfx_series_v = pd.Series(tfx_by_pid).reindex(pids_v)
 
-    survival_out = ensure_dir(os.path.join(model_out, f"survival{tag}"))
+    survival_out = ensure_dir(os.path.join(model_out, "survival"))
 
     _run_pluvicto_score_survival(
         ssgsea_scores,
@@ -440,7 +372,6 @@ def run_pluvicto_survival(
         pids_v,
         tfx_series_v,
         overwrite,
-        tag,
         always_km=_PLUVICTO_KM_PATHWAYS,
     )
     _run_pluvicto_score_survival(
@@ -454,233 +385,4 @@ def run_pluvicto_survival(
         pids_v,
         tfx_series_v,
         overwrite,
-        tag,
     )
-
-    # --- Forest plot 2: clinical / imaging variables ---
-    if not _PLUVICTO_CLINICAL_PATH.exists():
-        warn_missing_input("Pluvicto clinical / imaging Cox models", _PLUVICTO_CLINICAL_PATH)
-        return
-    clinical = load_pluvicto_clinical()
-    imaging_cols = [
-        "PSMA-PET_SUVmax", "PSMA-PET_SUVmean",
-        "PSMA-PET_PSMAexpression", "PSMA-PET_Volume",
-        "FDG_SUVmax", "FDG_SUVmean", "FDG_TLG", "FDG_Volume",
-    ]
-    extra_cols = ["Baseline_PSA"]
-    clin_cols = [c for c in imaging_cols + extra_cols if c in clinical.columns]
-    clin_pids = [p for p in pids_v if p in clinical.index]
-    if len(clin_pids) >= 10 and clin_cols:
-        clin_covs = clinical.loc[clin_pids, clin_cols]
-        time_c = time_v.loc[clin_pids]
-        event_c = event_v.loc[clin_pids]
-
-        cox_clin = compute_cox_univariate(time_c, event_c, clin_covs)
-        cox_clin.to_csv(
-            os.path.join(survival_out, f"cox_clinical_results{tag}.tsv"),
-            sep="\t", index=False)
-        _summarize_cox_ph_diagnostics(cox_clin, "clinical univariate", ph_column="ph_p")
-
-        cox_clin_mv = None
-        cox_clin_mv_valid = None
-        if tfx_series_v is not None:
-            tfx_clin = pd.to_numeric(tfx_series_v.reindex(clin_pids), errors="coerce")
-            cox_clin_mv = compute_cox_multivariate(
-                time_c,
-                event_c,
-                clin_covs,
-                tfx_clin,
-                adjust_name="TFx",
-            )
-            cox_clin_mv.to_csv(
-                os.path.join(survival_out, f"cox_clinical_results_mv{tag}.tsv"),
-                sep="\t",
-                index=False,
-            )
-            _summarize_cox_ph_diagnostics(
-                cox_clin_mv,
-                "clinical TFx-adjusted",
-                ph_column="ph_global_p",
-            )
-            cox_clin_mv_valid = cox_clin_mv.dropna(subset=["variable", "HR"])
-
-        cox_clin_valid = cox_clin.dropna(subset=["HR"])
-        if not cox_clin_valid.empty:
-            maybe_forest_plots(
-                overwrite,
-                cox_clin_valid,
-                os.path.join(survival_out, f"forest_clinical{tag}"),
-                hr_table_mv=cox_clin_mv_valid,
-                title=f"Cox PH — clinical & imaging variables{tag}",
-            )
-        _plot_pluvicto_significant_multivariate_kms(
-            cox_clin_mv,
-            clin_covs,
-            time_c,
-            event_c,
-            survival_out,
-            "clinical",
-            overwrite,
-            tag,
-        )
-
-
-def run_pluvicto_clinical_correlations(
-    pred: pd.DataFrame,
-    model_out: str,
-    overwrite: bool,
-    *,
-    shortlist_scores: Optional[pd.DataFrame] = None,
-    hallmark_scores: Optional[pd.DataFrame] = None,
-    subtypes_df: Optional[pd.DataFrame] = None,
-    cohort_label: str = "CRPC-Pluvicto",
-    score_label: str,
-    tag: str = "",
-) -> None:
-    """Scatter plots: FOLH1 vs PSMA-PET, scores vs imaging/TFx/ctDNA-Q."""
-    missing_inputs = [path for path in (_PLUVICTO_CLINICAL_PATH, _PLUVICTO_CTDNA_Q_PATH) if not path.exists()]
-    if missing_inputs:
-        for path in missing_inputs:
-            warn_missing_input("Pluvicto clinical correlations", path)
-        return
-    clinical = load_pluvicto_clinical()
-
-    # Match prediction samples to clinical data via patient ID
-    pid_map = {s: extract_pluvicto_patient_id(s) for s in pred.columns}
-    pid_to_sample: Dict[str, str] = {}
-    for s, pid in pid_map.items():
-        if pid in clinical.index and pid not in pid_to_sample:
-            pid_to_sample[pid] = s
-    pids = sorted(pid_to_sample.keys())
-    samples = [pid_to_sample[p] for p in pids]
-    if len(pids) < 5:
-        print(f"    [skip] Pluvicto clinical correlations: "
-              f"only {len(pids)} matched")
-        return
-    print(f"    Pluvicto clinical correlations: {len(pids)} patients matched")
-
-    corr_dir = "clinical_correlations" if not tag else f"clinical_correlations{tag}"
-    corr_out = ensure_dir(os.path.join(model_out, corr_dir))
-    sample_meta = pd.DataFrame(index=pids)
-    sample_meta["cohort"] = cohort_label
-    sample_meta["status"] = "discovery"
-    if subtypes_df is not None and "tfx" in subtypes_df.columns:
-        tfx_by_pid: Dict[str, float] = {}
-        for sample_name in samples:
-            if sample_name not in subtypes_df.index:
-                continue
-            tfx_value = pd.to_numeric(pd.Series([subtypes_df.loc[sample_name, "tfx"]]), errors="coerce").iloc[0]
-            tfx_by_pid[extract_pluvicto_patient_id(sample_name)] = float(tfx_value) if np.isfinite(tfx_value) else np.nan
-        sample_meta["tfx"] = pd.Series(tfx_by_pid).reindex(pids)
-    ctdna_q_by_sample = _pluvicto_ctdna_q_series(samples)
-    ctdna_q_by_pid = {
-        extract_pluvicto_patient_id(sample_name): float(ctdna_q)
-        for sample_name, ctdna_q in ctdna_q_by_sample.items()
-        if np.isfinite(ctdna_q)
-    }
-    sample_meta["ctdna_q"] = pd.Series(ctdna_q_by_pid).reindex(pids)
-
-    # --- FOLH1 vs PSMA-PET ---
-    if "FOLH1" in pred.index:
-        folh1_vals = pred.loc["FOLH1", samples].values.astype(float)
-        folh1_series = pd.Series(folh1_vals, index=pids)
-        for psma_col in ["PSMA-PET_SUVmax", "PSMA-PET_SUVmean",
-                         "PSMA-PET_PSMAexpression", "PSMA-PET_Volume"]:
-            if psma_col not in clinical.columns:
-                continue
-            clin_vals = pd.to_numeric(clinical.loc[pids, psma_col], errors="coerce")
-            valid = folh1_series.notna() & clin_vals.notna()
-            if valid.sum() < 5:
-                continue
-            log10_y = psma_col.endswith("_Volume") or psma_col.endswith("_TLG")
-            maybe(
-                clinical_correlation_scatter, overwrite,
-                folh1_series[valid], clin_vals[valid],
-                os.path.join(corr_out, f"FOLH1_vs_{psma_col}"),
-                xlabel="FOLH1 predicted expression (log₂CPM+1)",
-                ylabel=f"log10({psma_col})" if log10_y else psma_col,
-                title=f"FOLH1 vs {psma_col}",
-                sample_meta=sample_meta.loc[valid.index],
-                y_log10=log10_y,
-            )
-    else:
-        print("    [skip] FOLH1 not in predictions")
-
-    # --- CCP31 and pathway scores vs TFx / ctDNA-Q; CCP31 vs FDG ---
-    ccp31_series: Optional[pd.Series] = None
-    ccp31_xlabel = "CCP31 score"
-    if shortlist_scores is not None and "CCP.31" in shortlist_scores.index:
-        ccp31_series = pd.to_numeric(shortlist_scores.loc["CCP.31"].reindex(samples), errors="coerce")
-        ccp31_series.index = pids
-        ccp31_xlabel = f"CCP31 {score_label}"
-
-    score_series: List[Tuple[str, str, pd.Series, str]] = []
-    if ccp31_series is not None:
-        score_series.append(("CCP31", "CCP31", ccp31_series, ccp31_xlabel))
-
-    if hallmark_scores is not None:
-        for hallmark_term, display_name in (
-            ("HALLMARK_INFLAMMATORY_RESPONSE", "Hallmark inflammatory response"),
-            ("HALLMARK_INTERFERON_GAMMA_RESPONSE", "Hallmark interferon gamma response"),
-        ):
-            if hallmark_term not in hallmark_scores.index:
-                print(f"    [skip] {display_name}: Hallmark score not available")
-                continue
-            hallmark_series = pd.to_numeric(hallmark_scores.loc[hallmark_term].reindex(samples), errors="coerce")
-            hallmark_series.index = pids
-            score_series.append(
-                (
-                    hallmark_term,
-                    display_name,
-                    hallmark_series,
-                    f"{display_name} {score_label}",
-                )
-            )
-
-    comparators: List[Tuple[str, str, str, pd.Series]] = []
-    if "tfx" in sample_meta.columns:
-        comparators.append(("TFx", "TFx", "TFx", pd.to_numeric(sample_meta["tfx"], errors="coerce")))
-    comparators.append(("ctDNA_Q", "ctDNA-Q", "ctDNA-Q", pd.to_numeric(sample_meta["ctdna_q"], errors="coerce")))
-
-    for score_key, score_display, values, ylabel in score_series:
-        for comparator_key, comparator_display, xlabel, comparator_values in comparators:
-            valid = values.notna() & comparator_values.notna()
-            if int(valid.sum()) < 5:
-                print(
-                    f"    [skip] {score_display} vs {comparator_display}: fewer than 5 samples with both values"
-                )
-                continue
-            maybe(
-                clinical_correlation_scatter,
-                overwrite,
-                comparator_values[valid],
-                values[valid],
-                os.path.join(corr_out, f"{analysis_safe_name(score_key)}_vs_{comparator_key}"),
-                xlabel=f"log10({xlabel})" if comparator_key == "ctDNA_Q" else xlabel,
-                ylabel=ylabel,
-                title=f"{score_display} vs {comparator_display}",
-                sample_meta=sample_meta.loc[valid.index],
-                x_log10=comparator_key == "ctDNA_Q",
-            )
-
-    if ccp31_series is not None:
-        for fdg_col in ["FDG_SUVmax", "FDG_SUVmean", "FDG_TLG", "FDG_Volume"]:
-            if fdg_col not in clinical.columns:
-                continue
-            clin_vals = pd.to_numeric(clinical.loc[pids, fdg_col], errors="coerce")
-            valid = ccp31_series.notna() & clin_vals.notna()
-            if valid.sum() < 5:
-                continue
-            log10_y = fdg_col.endswith("_Volume") or fdg_col.endswith("_TLG")
-            maybe(
-                clinical_correlation_scatter, overwrite,
-                ccp31_series[valid], clin_vals[valid],
-                os.path.join(corr_out, f"CCP31_vs_{fdg_col}"),
-                xlabel=ccp31_xlabel,
-                ylabel=f"log10({fdg_col})" if log10_y else fdg_col,
-                title=f"CCP31 vs {fdg_col}",
-                sample_meta=sample_meta.loc[valid.index],
-                y_log10=log10_y,
-            )
-    else:
-        print("    [skip] CCP31 gene set not available")

@@ -25,6 +25,8 @@ from matplotlib.legend import Legend
 from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
+
+from analysis.estimands import DE_ABS_LFC, DE_PADJ, GSEA_FDR
 import seaborn as sns
 from scipy.stats import kstest, pearsonr, spearmanr
 
@@ -2141,8 +2143,8 @@ def benchmark_cohort_retention_curve(
 def volcano_plot(
     de_results: pd.DataFrame,
     name: str,
-    padj_thresh: float = 0.05,
-    lfc_thresh: float = 1.0,
+    padj_thresh: float = DE_PADJ,
+    lfc_thresh: float = DE_ABS_LFC,
     contrast_name: str = "NEPC-ARPC",
 ) -> None:
     """Volcano plot from limma topTable results.
@@ -2208,7 +2210,7 @@ def enrichment_dot_plot(
     gsea_df: pd.DataFrame,
     name: str,
     contrast_name: str = "NEPC-ARPC",
-    fdr_thresh: float = 0.25,
+    fdr_thresh: float = GSEA_FDR,
     n_top: int = 30,
     title: Optional[str] = None,
 ) -> None:
@@ -3870,8 +3872,8 @@ def interval_grid(
     """
     width = max(len(row_x_order[value]) for value in row_order)
     fig, axes = plt.subplots(
-        len(row_order), len(column_order), figsize=(1.6 + 0.62 * width * len(column_order), 0.6 + 2.35 * len(row_order)),
-        sharey="col", squeeze=False, gridspec_kw={"wspace": 0.22, "hspace": 0.55},
+        len(row_order), len(column_order), figsize=(1.6 + 1.15 * width * len(column_order), 0.6 + 2.85 * len(row_order)),
+        sharey="col", squeeze=False, gridspec_kw={"wspace": 0.16, "hspace": 0.8},
     )
     style = _series_style(series_order, None)
     references = column_references or {}
@@ -3880,7 +3882,7 @@ def interval_grid(
             panel = table.loc[(table[row] == row_value) & (table[column] == column_value)]
             _interval_panel(
                 ax, panel, name, x=x, order=list(row_x_order[row_value]), series=series, series_order=series_order, style=style,
-                connect=True, reference=references.get(column_value), tick_fontsize=8,
+                connect=True, reference=references.get(column_value), tick_fontsize=6.5,
             )
             ax.set_xlabel(str(row_value), fontsize=9)
             ax.set_ylabel(str(column_value), fontsize=9)
@@ -4014,32 +4016,35 @@ def benchmark_condition_panels(
     reference: Optional[float] = None,
     title: str = "",
 ) -> None:
-    """Models compared within panels, each model and cohort a vertical of markers sized by a third condition.
+    """Compare models in stacked panels with a shared scale and separate capped intervals.
 
     One strip per ``facet`` value; within it models are placed along the x
     axis in their benchmark colours, cohorts sit side by side with their own
-    marker, and the values of ``size_by`` share that vertical, the first of
+    marker, and the values of ``size_by`` sit side by side, the first of
     ``size_order`` drawn largest. ``table`` needs ``model``, ``cohort``,
     ``estimate``, ``ci_low`` and ``ci_high``; a condition without an estimate
     is simply absent.
     """
     colours = _bench_color_map(list(model_order))
     sizes = dict(zip(size_order, np.linspace(9.5, 4.0, len(size_order))))
-    cohort_offsets = dict(zip(cohort_order, np.linspace(-0.2, 0.2, len(cohort_order)) if len(cohort_order) > 1 else [0.0]))
-    # The markers of one vertical are spread just enough for their intervals to be told apart.
-    size_offsets = dict(zip(size_order, np.linspace(-0.06, 0.06, len(size_order)) if len(size_order) > 1 else [0.0]))
-    fig, axes = plt.subplots(1, len(facet_order), figsize=(1.6 + (0.9 * len(model_order) + 0.6) * len(facet_order), 4.8), sharey=True, squeeze=False)
-    for ax, facet_value in zip(axes[0], facet_order):
+    # Leave a gap between cohorts and enough physical space for the fixed-size interval caps.
+    slots = len(cohort_order) * (len(size_order) + 1)
+    offsets = (np.arange(len(size_order)) - (slots - 2) / 2) / slots
+    fig, axes = plt.subplots(
+        len(facet_order), 1, figsize=(1.6 + 0.18 * slots * len(model_order), 1.6 + 2.4 * len(facet_order)),
+        sharex=True, sharey=True, squeeze=False, gridspec_kw={"hspace": 0.06},
+    )
+    for ax, facet_value in zip(axes[:, 0], facet_order):
         panel = table.loc[table[facet] == facet_value]
         for position, model in enumerate(model_order):
-            for cohort in cohort_order:
+            for cohort_index, cohort in enumerate(cohort_order):
                 rows = panel.loc[(panel["model"] == model) & (panel["cohort"] == cohort)].set_index(size_by)
                 if rows.index.duplicated().any():
                     raise ValueError(f"{name}: {model} in {cohort} has more than one estimate per {size_by} in {facet_value}.")
-                for size_value in size_order:
+                for size_value, offset in zip(size_order, offsets):
                     if size_value not in rows.index or not np.isfinite(rows.loc[size_value, "estimate"]):
                         continue
-                    x = np.array([position + cohort_offsets[cohort] + size_offsets[size_value]])
+                    x = np.array([position + cohort_index / len(cohort_order) + offset])
                     row = rows.loc[size_value]
                     low = row["ci_low"] if np.isfinite(row["ci_low"]) else row["estimate"]
                     high = row["ci_high"] if np.isfinite(row["ci_high"]) else row["estimate"]
@@ -4050,12 +4055,13 @@ def benchmark_condition_panels(
                     )
         if reference is not None:
             ax.axhline(reference, color="#888888", linestyle="--", linewidth=1.0, zorder=1)
-        ax.set_xticks(np.arange(len(model_order)))
-        ax.set_xticklabels(list(model_order), rotation=45, ha="right", fontsize=9)
-        ax.set_xlim(-0.6, len(model_order) - 0.4)
         ax.grid(True, axis="y", alpha=0.3)
-        ax.set_title(str((facet_titles or {}).get(facet_value, facet_value)), fontsize=10)
-    axes[0][0].set_ylabel(ylabel)
+        ax.set_ylabel(ylabel, fontsize=9)
+        ax.text(1.01, 0.5, str((facet_titles or {}).get(facet_value, facet_value)), transform=ax.transAxes, va="center", fontweight="bold")
+    ax = axes[-1, 0]
+    ax.set_xticks(np.arange(len(model_order)))
+    ax.set_xticklabels(list(model_order), rotation=45, ha="right", fontsize=9)
+    ax.set_xlim(-0.5, len(model_order) - 0.5)
     handles = [
         Line2D([], [], marker=COHORT_MARKERS.get(cohort, "o"), color="#666666", markeredgecolor="#333333", linestyle="none", markersize=8, label=cohort)
         for cohort in cohort_order
@@ -4063,9 +4069,9 @@ def benchmark_condition_panels(
         Line2D([], [], marker="o", color="#999999", markeredgecolor="#555555", linestyle="none", markersize=sizes[value], label=str(value))
         for value in size_order
     ]
-    cohort_legend = fig.legend(handles=handles[:len(cohort_order)], fontsize=9, frameon=False, loc="lower left", bbox_to_anchor=(0.92, 0.55))
+    cohort_legend = fig.legend(handles=handles[:len(cohort_order)], fontsize=9, frameon=False, loc="lower left", bbox_to_anchor=(0.96, 0.55))
     fig.add_artist(cohort_legend)
-    fig.legend(handles=handles[len(cohort_order):], fontsize=9, frameon=False, title=size_title or None, loc="upper left", bbox_to_anchor=(0.92, 0.5))
+    fig.legend(handles=handles[len(cohort_order):], fontsize=9, frameon=False, title=size_title or None, loc="upper left", bbox_to_anchor=(0.96, 0.5))
     if title:
         fig.suptitle(title, fontsize=12, fontweight="bold")
     _save_with_table(fig, table, name)
