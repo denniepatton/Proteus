@@ -28,8 +28,8 @@ from analysis.estimands import ACTIVITY_THRESHOLD, youden_cut
 __all__ = [
     "Method", "METHODS", "BASELINES", "EPIC_SCORE_COLUMNS", "DATASETS", "PROTEUS_FIELDS", "Benchmark",
     "method_paths", "method_path", "load_method_matrix", "load_proteus_fields", "tds_fold_prediction_path", "load_oof_fields",
-    "load_benchmark", "common_finite", "coverage_table", "method_registry_table",
-    "training_expression_baseline", "DEVELOPMENT_PREDICTIONS", "CUT_COLUMNS", "development_cuts", "activity_cut",
+    "load_benchmark", "common_finite", "activity_population", "coverage_table", "method_registry_table",
+    "training_expression_baseline", "DEVELOPMENT_PREDICTIONS", "CUT_COLUMNS", "development_fold_paths", "development_cuts", "activity_cut",
 ]
 
 HOLDOUT_ROOT = PROJECT_ROOT / "results_holdout"
@@ -357,6 +357,15 @@ def common_finite(truth: np.ndarray, scores: Sequence[np.ndarray]) -> np.ndarray
     return finite
 
 
+def activity_population(truth: np.ndarray, scores: Dict[str, np.ndarray], view: str) -> Tuple[Dict[str, np.ndarray], np.ndarray]:
+    """Intersect the displayed methods before calibration, never conditioning on AOR."""
+    present = {
+        name: values for name, values in scores.items()
+        if not (view == "SUBSET" and name in BASELINES) and np.isfinite(values).any()
+    }
+    return present, common_finite(truth, list(present.values()))
+
+
 def coverage_table(benchmark: Benchmark) -> pd.DataFrame:
     """Observations each method can be scored on, and what is lost when all methods must share them."""
     truth_finite = np.isfinite(benchmark.truth)
@@ -444,7 +453,7 @@ EVALUATION_SOURCE = "evaluation cohort and gene set"
 CUT_COLUMNS = ["method", "calibration_source", "cohort", "gene_set", "threshold", "youden_j", "n_observations", "evaluation_labels_used"]
 
 
-def _development_fold_paths(method: str) -> List[Path]:
+def development_fold_paths(method: str) -> List[Path]:
     directory, _ = DEVELOPMENT_PREDICTIONS[method]
     return [directory / f"CV-fold_{fold}" / f"validation-fold_{fold}_predictions_tumor.tsv" for fold in TDS_FOLDS]
 
@@ -472,7 +481,7 @@ def development_cuts(cache_dir: Optional[Path] = None) -> pd.DataFrame:
     truth: Optional[pd.DataFrame] = None
     predictions: Dict[str, pd.DataFrame] = {}
     for method, (_, column) in DEVELOPMENT_PREDICTIONS.items():
-        paths = _development_fold_paths(method)
+        paths = development_fold_paths(method)
         absent = [path for path in paths if not path.exists()]
         if absent:
             warn_missing_input(f"{method} held-out-fold predictions for its activity cut", absent[0])

@@ -59,6 +59,7 @@ from analysis.comparators import (
     BASELINES,
     METHODS,
     activity_cut,
+    activity_population,
     load_method_matrix,
     method_path,
     method_paths,
@@ -556,6 +557,7 @@ def _confusion_rows(
     genes: Sequence[str],
     cohort: str,
     gene_set: str,
+    view: str = "COMPLETE",
 ) -> List[Dict[str, Any]]:
     """On/off confusion of every model over ``genes`` in one cohort, each model at its activity cut.
 
@@ -583,18 +585,17 @@ def _confusion_rows(
             "coverage": float(confusion.get("coverage", float("nan"))),
         })
 
-    for model_name in model_order:
-        if model_name not in model_preds:
-            continue
-        pred_wide = model_preds[model_name]
-        samples = [sample for sample in pred_wide.columns if sample in truth_wide.columns]
-        model_genes = [gene_name for gene_name in genes if gene_name in pred_wide.index]
-        if len(samples) < 3 or len(model_genes) < 5:
-            continue
-        truth = truth_wide.loc[model_genes, samples].to_numpy(dtype=np.float64).ravel()
-        prediction = pred_wide.loc[model_genes, samples].to_numpy(dtype=np.float64).ravel()
-        paired = np.isfinite(truth) & np.isfinite(prediction)
-        cut = activity_cut(model_name, truth[paired] >= ONOFF_THRESHOLD, prediction[paired], cohort, gene_set)
+    samples = truth_wide.columns
+    model_genes = truth_wide.index.intersection(genes)
+    observed = truth_wide.loc[model_genes].to_numpy(dtype=np.float64)
+    scores, shared = activity_population(observed, {
+        name: model_preds[name].reindex(index=model_genes, columns=samples).to_numpy(dtype=np.float64)
+        for name in model_order if name in model_preds
+    }, view)
+    truth = observed[shared]
+    for model_name, values in scores.items():
+        prediction = values[shared]
+        cut = activity_cut(model_name, truth >= ONOFF_THRESHOLD, prediction, cohort, gene_set)
         if cut is None:
             continue
         append(model_name, compute_onoff_confusion(truth, prediction, threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"])), cut)
@@ -602,7 +603,7 @@ def _confusion_rows(
         if all(mdn_tables.get(key) is not None for key in mdn_keys):
             activity_odds_ratio = mdn_activity_odds_ratio_wide(
                 *[mdn_tables[key].reindex(index=model_genes, columns=samples) for key in mdn_keys],
-            ).to_numpy(dtype=np.float64).ravel()
+            ).to_numpy(dtype=np.float64)[shared]
             append(f"{model_name} (uncertainty-informed)", compute_onoff_confusion(
                 truth, prediction, activity_odds_ratio_flat=activity_odds_ratio, abstain_bound=aor_bound(),
                 threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"]),
@@ -627,7 +628,7 @@ def _view_confusion_rows(
         for view_name, view_models in benchmark_model_views().items():
             view_order = _call_view_models(view_name, view_models, model_preds)
             if view_order:
-                rows[(view_name, gs_display)] = _confusion_rows(truth_wide, model_preds, proteus_mdn, view_order, genes, cohort, gs_display)
+                rows[(view_name, gs_display)] = _confusion_rows(truth_wide, model_preds, proteus_mdn, view_order, genes, cohort, gs_display, view_name)
     return rows
 
 
@@ -692,7 +693,6 @@ def run_benchmarking_panft(args: argparse.Namespace) -> None:
 def _run_patient_benchmark(args: argparse.Namespace) -> None:
     """Panels and tables of the original-depth patient benchmark (COMPLETE and SUBSET views)."""
     out_dir = section_results_dir("Benchmarking_Patient")
-    write_run_manifest("Benchmarking_Patient", out_dir, args)
 
     subset_view_models = tuple(benchmark_model_views().get("SUBSET", ()))
     pooled_threshold_pairs: Dict[str, Dict[str, List[np.ndarray]]] = {}
@@ -797,6 +797,13 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
         if not model_preds:
             print(f"  [skip] No model predictions for {cohort}")
             continue
+
+        # A missing COMPLETE-only score must not remove a SUBSET observation.
+        call_preds = model_preds.copy()
+        _add_benchmark_baselines(truth_wide, call_preds)
+        for key, rows in _view_confusion_rows(truth_wide, call_preds, proteus_mdn, cohort).items():
+            confusion_rows.setdefault(key, []).extend(rows)
+        del call_preds
 
         # Restrict truth and every model to the single sample set common to all
         # models, so each model is scored on identical patients. Without this,
@@ -1010,9 +1017,6 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
                 pair_store["truth_flat"].append(flattened["truth_flat"])
                 pair_store["activity_odds_ratio_flat"].append(flattened["activity_odds_ratio_flat"])
 
-        for key, rows in _view_confusion_rows(truth_wide, model_preds, proteus_mdn, cohort).items():
-            confusion_rows.setdefault(key, []).extend(rows)
-
     metrics_table = pd.DataFrame(all_metrics_rows)
     gene_rho_table = pd.DataFrame(all_gene_rho_rows)
     sample_rho_table = pd.DataFrame(all_sample_rho_rows)
@@ -1137,7 +1141,7 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
         present_models = set(conf_df["model"].astype(str))
         maybe(
             benchmark_patient_onoff_confusion_plot,
-            args.overwrite,
+            True,
             conf_df,
             os.path.join(view_out, stem),
             title=f"On/Off Confusion - {gs_display} (withheld where |AOR| \u2264 {aor_bound():g}), by cohort",
@@ -1176,6 +1180,7 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
             # The driver analysis reads the compiled TDS training stores, which may live on another filesystem.
             warn_missing_input(f"CIDriverAnalysis inputs ({error})", Path(os.environ.get("PROTEUS_ZARR_DIR", "compiled Zarr stores")))
 
+    write_run_manifest("Benchmarking_Patient", out_dir, args)
     print("\n  Done")
 
 

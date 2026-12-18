@@ -19,13 +19,13 @@ from analysis.analysis_utils import (
     load_pluvicto_outcomes,
 )
 from analysis.program_scores import HALLMARK_MIN_SIZE, SHORTLIST_MIN_SIZE, ranking_universe, score_expression, write_score_tables
+from analysis.cohorts import load_wgs_depth
 from analysis.enrichment_utils import (
     load_gmt as _load_gmt,
 )
 from analysis.plot_utils import kaplan_meier_plot
 from analysis.common import (
     analysis_safe_name,
-    load_filtered_subtypes_for_reference,
     maybe,
     maybe_forest_plots,
 )
@@ -107,7 +107,7 @@ def _plot_pluvicto_significant_multivariate_kms(
     """Write exploratory KM plots for multivariate Pluvicto survival hits.
 
     These curves are intentionally a visualization layer only: selection comes
-    from the TFx-adjusted Cox screen, then each displayed feature is median-split
+    from the TFx- and depth-adjusted Cox screen, then each displayed feature is median-split
     for a readable KM summary. The Cox model remains the inferential analysis.
     Features named in *always* are drawn whatever the screen returns, so a
     panel shown in the manuscript does not depend on a significance filter.
@@ -131,7 +131,7 @@ def _plot_pluvicto_significant_multivariate_kms(
     sort_q = pd.to_numeric(selected.get("q_value"), errors="coerce")
     sort_p = pd.to_numeric(selected["p"], errors="coerce")
     selected = selected.assign(_sort_q=sort_q.fillna(np.inf), _sort_p=sort_p.fillna(np.inf))
-    selected = selected.sort_values(["_sort_q", "_sort_p", "variable"]).head(6).assign(selected_by="TFx-adjusted Cox screen")
+    selected = selected.sort_values(["_sort_q", "_sort_p", "variable"]).head(6).assign(selected_by="TFx- and depth-adjusted Cox screen")
     prespecified = mv_valid.loc[mv_valid["variable"].isin(list(always)) & ~mv_valid["variable"].isin(selected["variable"])]
     selected = pd.concat([selected, prespecified.assign(selected_by="prespecified panel")])
     if selected.empty:
@@ -206,7 +206,7 @@ def _run_pluvicto_score_survival(
     event_v: pd.Series,
     samples_v: List[str],
     pids_v: List[str],
-    tfx_series_v: Optional[pd.Series],
+    adjustments: pd.DataFrame,
     overwrite: bool,
     always_km: Sequence[str] = (),
 ) -> None:
@@ -238,49 +238,16 @@ def _run_pluvicto_score_survival(
     )
     _summarize_cox_ph_diagnostics(cox_scores, f"{score_label} univariate", ph_column="ph_p")
 
-    cox_sig = cox_scores.dropna(subset=["HR"])
+    cox_scores_mv = compute_cox_multivariate(time_s, event_s, covariates, adjustments.loc[matched_pids])
+    cox_scores_mv.to_csv(os.path.join(survival_out, f"cox_{output_stem}_results_mv.tsv"), sep="\t", index=False)
+    _summarize_cox_ph_diagnostics(cox_scores_mv, f"{score_label} TFx- and depth-adjusted", ph_column="ph_global_p")
+    cox_sig = cox_scores_mv.dropna(subset=["HR"]).sort_values("HR")
     if cox_sig.empty:
         print(f"    [skip] {score_label}: no finite Cox estimates")
         return
 
-    cox_scores_mv = None
-    show_rows_mv = None
-    if tfx_series_v is not None:
-        # Restore the pre-limma behavior the user asked to preserve: Pluvicto
-        # survival keeps a TFx-adjusted Cox branch even though limma no longer
-        # uses TFx as a modeled covariate.
-        tfx_series = pd.to_numeric(tfx_series_v.reindex(matched_pids), errors="coerce")
-        cox_scores_mv = compute_cox_multivariate(
-            time_s,
-            event_s,
-            covariates,
-            tfx_series,
-            adjust_name="TFx",
-        )
-        cox_scores_mv.to_csv(
-            os.path.join(survival_out, f"cox_{output_stem}_results_mv.tsv"),
-            sep="\t",
-            index=False,
-        )
-        _summarize_cox_ph_diagnostics(
-            cox_scores_mv,
-            f"{score_label} TFx-adjusted",
-            ph_column="ph_global_p",
-        )
-
-    cox_sig = cox_sig.sort_values("HR")
-    n_show = min(10, len(cox_sig))
-    show_rows = pd.concat([cox_sig.head(n_show), cox_sig.tail(n_show)])
-    show_rows = show_rows.drop_duplicates(subset=["variable"])
-    if cox_scores_mv is not None:
-        cox_scores_mv_valid = cox_scores_mv.dropna(subset=["variable", "HR"])
-        if not cox_scores_mv_valid.empty:
-            show_rows_mv = (
-                cox_scores_mv_valid.set_index("variable")
-                .reindex(show_rows["variable"])
-                .dropna(subset=["HR"])
-                .reset_index()
-            )
+    show_rows_mv = pd.concat([cox_sig.head(10), cox_sig.tail(10)]).drop_duplicates("variable")
+    show_rows = cox_scores.set_index("variable").loc[show_rows_mv["variable"]].reset_index()
 
     maybe_forest_plots(
         overwrite,
@@ -307,7 +274,7 @@ def run_pluvicto_survival(
     shortlist_scores: Optional[pd.DataFrame],
     model_out: str,
     overwrite: bool,
-    minimum_tfx: float = 0.0,
+    baseline_metadata: pd.DataFrame,
 ) -> None:
     """Forest plots and KM curves for Pluvicto survival analysis."""
     outcomes = load_pluvicto_outcomes()
@@ -324,7 +291,6 @@ def run_pluvicto_survival(
         if pid in matched_pids and pid not in pid_to_sample:
             pid_to_sample[pid] = s
     pids = sorted(pid_to_sample.keys())
-    samples = [pid_to_sample[p] for p in pids]
 
     time = outcomes.loc[pids, "survival_days"]
     event = outcomes.loc[pids, "Death"]
@@ -333,31 +299,14 @@ def run_pluvicto_survival(
     samples_v = [pid_to_sample[p] for p in pids_v]
     time_v = time.loc[pids_v].astype(float)
     event_v = event.loc[pids_v].astype(int)
-    print(f"    Pluvicto survival: {len(pids_v)} patients with events "
+    print(f"    Pluvicto survival: {len(pids_v)} patients with known outcomes "
           f"({int(event_v.sum())} deaths)")
 
-    pluvicto_subtypes = load_filtered_subtypes_for_reference(
-        "CRPC-Pluvicto",
-        samples_v,
-        minimum_tfx=minimum_tfx,
-        report_context="Discovery_Patient CRPC-Pluvicto survival",
-    )
-    tfx_series_v: Optional[pd.Series] = None
-    if pluvicto_subtypes is not None and "tfx" in pluvicto_subtypes.columns:
-        # Convert the per-sample subtype table back to the patient IDs used by
-        # the survival models so TFx adjustment stays aligned with the chosen
-        # baseline sample for each patient.
-        tfx_by_pid: Dict[str, float] = {}
-        for sample_name in samples_v:
-            if sample_name not in pluvicto_subtypes.index:
-                continue
-            tfx_value = pd.to_numeric(
-                pd.Series([pluvicto_subtypes.loc[sample_name, "tfx"]]),
-                errors="coerce",
-            ).iloc[0]
-            patient_id = extract_pluvicto_patient_id(sample_name)
-            tfx_by_pid[patient_id] = float(tfx_value) if np.isfinite(tfx_value) else np.nan
-        tfx_series_v = pd.Series(tfx_by_pid).reindex(pids_v)
+    adjustments = baseline_metadata.loc[samples_v, ["tfx"]].astype(float)
+    adjustments["depth"] = load_wgs_depth().loc["CRPC-Pluvicto"]
+    if not np.isfinite(adjustments.to_numpy()).all():
+        raise ValueError("Pluvicto survival requires TFx and depth for every selected C1 library")
+    adjustments.index = pids_v
 
     survival_out = ensure_dir(os.path.join(model_out, "survival"))
 
@@ -370,7 +319,7 @@ def run_pluvicto_survival(
         event_v,
         samples_v,
         pids_v,
-        tfx_series_v,
+        adjustments,
         overwrite,
         always_km=_PLUVICTO_KM_PATHWAYS,
     )
@@ -383,6 +332,6 @@ def run_pluvicto_survival(
         event_v,
         samples_v,
         pids_v,
-        tfx_series_v,
+        adjustments,
         overwrite,
     )

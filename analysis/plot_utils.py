@@ -26,7 +26,7 @@ from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
 
-from analysis.estimands import DE_ABS_LFC, DE_PADJ, GSEA_FDR
+from analysis.estimands import DE_ABS_LFC, DE_PADJ, GSEA_FDR, aor_bound, aor_calls
 import seaborn as sns
 from scipy.stats import kstest, pearsonr, spearmanr
 
@@ -53,6 +53,7 @@ __all__ = [
     'COHORT_MARKERS',
     'confusion_matrix_heatmap',
     'double_heatmap',
+    'drug_target_boxes',
     'enrichment_dot_plot',
     'forest_plot',
     'panel_size_curves',
@@ -2289,12 +2290,13 @@ def enrichment_dot_plot(
     neg_log_fdr = -np.log10(df["fdr"].clip(lower=1e-10).values)
     # Scale to reasonable point sizes
     size_min, size_max = 30, 250
-    if neg_log_fdr.max() > neg_log_fdr.min():
-        sizes = size_min + (size_max - size_min) * (
-            (neg_log_fdr - neg_log_fdr.min()) / (neg_log_fdr.max() - neg_log_fdr.min())
-        )
-    else:
-        sizes = np.full_like(neg_log_fdr, (size_min + size_max) / 2)
+    def marker_area(values):
+        low, high = neg_log_fdr.min(), neg_log_fdr.max()
+        if high == low:
+            return np.full_like(values, (size_min + size_max) / 2)
+        return np.interp(values, [low, high], [size_min, size_max])
+
+    sizes = marker_area(neg_log_fdr)
 
     max_label_chars = int(df["label"].astype(str).map(len).max()) if not df.empty else 0
     left_margin_in = min(4.0, max(1.6, 0.06 * max_label_chars + 0.35))
@@ -2320,13 +2322,13 @@ def enrichment_dot_plot(
     # drawn hollow (open outline in the direction color).
     significant = df["fdr"].values < fdr_thresh
     sig_count = int(significant.sum())
-    face_colors = [color if is_sig else "none" for color, is_sig in zip(colors, significant)]
+    face_colors = [color if is_sig else "white" for color, is_sig in zip(colors, significant)]
     edge_colors = ["white" if is_sig else color for color, is_sig in zip(colors, significant)]
-    line_widths = [0.5 if is_sig else 1.1 for is_sig in significant]
+    line_widths = [0.5 if is_sig else 1.4 for is_sig in significant]
 
     y_pos = np.arange(len(df))
     ax.scatter(df["nes"].values, y_pos, facecolors=face_colors, s=sizes,
-               alpha=0.85, edgecolors=edge_colors, linewidths=line_widths)
+               zorder=3, edgecolors=edge_colors, linewidths=line_widths)
     ax.set_yticks(y_pos)
     ax.set_yticklabels(df["label"].values, fontsize=8)
     ax.axvline(0, color="grey", ls="-", lw=0.6, alpha=0.5)
@@ -2362,19 +2364,15 @@ def enrichment_dot_plot(
         Line2D([0], [0], marker="o", color="w", markerfacecolor="#888888",
                markeredgecolor="white", markersize=8,
                label=f"FDR < {fdr_thresh:g} (n={sig_count})"),
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="none",
-               markeredgecolor="#888888", markersize=8, label="n.s."),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="white",
+               markeredgecolor="#888888", markeredgewidth=1.4, markersize=8, label="n.s."),
     ]
     # Size legend (small / large)
     for fdr_val, lbl in [(0.05, "FDR=0.05"), (0.001, "FDR=0.001")]:
-        sz = size_min + (size_max - size_min) * (
-            (-np.log10(fdr_val) - neg_log_fdr.min())
-            / max(neg_log_fdr.max() - neg_log_fdr.min(), 1e-6)
-        )
-        sz = np.clip(sz, size_min, size_max)
+        sz = marker_area(-np.log10(fdr_val))
         legend_elements.append(
             Line2D([0], [0], marker="o", color="w", markerfacecolor="#888888",
-                   markersize=np.sqrt(sz) * 0.6, label=lbl),
+                   markersize=np.sqrt(sz), markeredgewidth=0.5, label=lbl),
         )
     ax.legend(handles=legend_elements, loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=7,
               framealpha=0.8, handletextpad=0.5)
@@ -2391,19 +2389,66 @@ def enrichment_dot_plot(
 _STATUS_BOX_COLORS = ("#BBDDEE", "#EE9955")
 
 
-def _draw_boxes(ax: plt.Axes, data: Sequence[np.ndarray], positions: Sequence[float], colors: Sequence[str]) -> None:
-    """Filled boxes without fliers: the box of every two-status comparison, whose points are drawn over it."""
+def _draw_boxes(ax: plt.Axes, data: Sequence[np.ndarray], positions: Sequence[float], colors: Sequence[str], *, horizontal: bool = False) -> None:
+    """Filled boxes without separate fliers because individual observations are overlaid."""
     bp = ax.boxplot(
-        data, positions=positions, widths=0.5,
+        data, positions=positions, widths=0.56 if horizontal else 0.5, vert=not horizontal,
         patch_artist=True,
         medianprops=dict(color="black", linewidth=1.5),
         flierprops=dict(markersize=0),
         showfliers=False,
     )
-    for patch, c in zip(bp["boxes"], colors):
+    for i, (patch, c) in enumerate(zip(bp["boxes"], colors)):
+        if horizontal:
+            patch.set_facecolor(mpl.colors.to_rgba(c, 0.25))
+            patch.set_edgecolor(c)
+            for line in [bp["medians"][i], *bp["whiskers"][2*i:2*i+2], *bp["caps"][2*i:2*i+2]]:
+                line.set_color(c)
+            continue
         patch.set_facecolor(c)
         patch.set_alpha(0.6)
         patch.set_edgecolor("black")
+
+
+def drug_target_boxes(predictions: pd.DataFrame, aor: pd.DataFrame, name: str) -> None:
+    """Baseline distributions include every prediction; abstention changes only marker fill."""
+    colors = [color for color in ("#265E96", "#651B6B", "#F97C00") for _ in range(2)]
+    aliases = {"FOLH1": " (PSMA)", "KLK3": " (PSA)", "CD276": " (B7–H3)", "TACSTD2": " (TROP2)"}
+    values = predictions.to_numpy(dtype=float)
+    odds = aor.loc[predictions.index, predictions.columns].to_numpy(dtype=float)
+    if not np.isfinite(values).all() or not np.isfinite(odds).all():
+        raise ValueError("Pluvicto drug targets require finite baseline predictions and AOR values")
+    active, inactive = aor_calls(odds)
+    retained = active | inactive
+    positions = range(len(values))
+    rng = np.random.default_rng(42)
+    _ensure_dir(name)
+    fig, ax = plt.subplots(figsize=(5.2, 1.55))
+    _draw_boxes(ax, list(values), positions, colors, horizontal=True)
+    for pos, color in enumerate(colors):
+        jitter = rng.uniform(-0.1, 0.1, size=values.shape[1])
+        ax.scatter(values[pos], pos + jitter, s=8, linewidths=0.6,
+                   edgecolors=mpl.colors.to_rgba(color, 0.8),
+                   facecolors=[mpl.colors.to_rgba(color, 0.8) if keep else "none" for keep in retained[pos]], zorder=3)
+    ax.set_yticks(positions, [gene + aliases.get(gene, "") for gene in predictions.index], fontstyle="italic")
+    for label, color in zip(ax.get_yticklabels(), colors):
+        label.set_color(color)
+    ax.set_ylim(len(values) - 0.7, -0.3)
+    upper = max(12, 2 * np.ceil(values.max() / 2))
+    ax.set_xticks(np.arange(0, upper + 1, 2))
+    ax.set_xlim(-0.06, upper + 0.06)
+    ax.tick_params(labelsize=9, length=3, pad=2)
+    ax.set_xlabel("Predicted log₂(CPM+1)", fontsize=8)
+    bound = aor_bound()
+    ax.legend(handles=[
+        Line2D([], [], linestyle="none", marker="o", color="#999999", markersize=6,
+               markerfacecolor=face, label=label)
+        for face, label in (("#999999", f"Retained (|AOR| > {bound:g})"), ("none", f"Abstained (|AOR| ≤ {bound:g})"))
+    ], loc="lower right", bbox_to_anchor=(1, 1.08), frameon=False, fontsize=7, alignment="left",
+       title="Uncertainty-based abstention", title_fontproperties={"weight": "bold", "size": 8})
+    sns.despine(ax=ax)
+    fig.savefig(f"{name}.pdf", bbox_inches="tight")
+    plt.close(fig)
 
 
 def grouped_metric_boxes(
@@ -2644,14 +2689,14 @@ def forest_plot(
     lower/upper CI bounds, p-value, and variable label.
 
     When *hr_table_mv* is provided (multivariate results, e.g.
-    TFx-adjusted), both univariate and multivariate HRs are shown:
+    TFx- and depth-adjusted), both univariate and multivariate HRs are shown:
 
     - **Univariate**: black (significant) / gray (non-significant)
     - **Multivariate**: maroon (significant) / faded maroon (non-sig)
     - **Significant** markers are diamonds at full saturation
     - **Non-significant** markers are circles at reduced saturation
 
-    When *mv_only* is True, only the multivariate/TFx-adjusted HRs are
+    When *mv_only* is True, only the multivariate/TFx- and depth-adjusted HRs are
     drawn (the univariate series is omitted). ``hr_table`` still supplies
     the variable ordering and labels; a multivariate table is required.
 
@@ -2669,7 +2714,7 @@ def forest_plot(
     if mv_only and not has_mv:
         return
     if mv_only:
-        # TFx-adjusted-only plots order rows by the adjusted (multivariate) HR
+        # TFx- and depth-adjusted-only plots order rows by the adjusted (multivariate) HR
         # rather than inheriting the univariate ordering used by the combined
         # plot. Variables absent from the multivariate table cannot be drawn.
         mv_hr_lookup = hr_table_mv.set_index(label_col)[hr_col]
@@ -2796,9 +2841,9 @@ def forest_plot(
         if mv_only:
             legend_elements = [
                 Line2D([0], [0], color=_MAROON, marker="D", markersize=6,
-                       lw=1.5, label="Multivariate / TFx-adj. (sig.)"),
+                       lw=1.5, label="TFx + depth adj. (sig.)"),
                 Line2D([0], [0], color=_MAROON_FADED, marker="o", markersize=6,
-                       lw=1.5, alpha=0.45, label="Multivariate / TFx-adj. (n.s.)"),
+                       lw=1.5, alpha=0.45, label="TFx + depth adj. (n.s.)"),
             ]
         else:
             legend_elements = [
@@ -2807,9 +2852,9 @@ def forest_plot(
                 Line2D([0], [0], color="#AAAAAA", marker="o", markersize=6,
                        lw=1.5, alpha=0.45, label="Univariate (n.s.)"),
                 Line2D([0], [0], color=_MAROON, marker="D", markersize=6,
-                       lw=1.5, label="Multivariate / TFx-adj. (sig.)"),
+                       lw=1.5, label="TFx + depth adj. (sig.)"),
                 Line2D([0], [0], color=_MAROON_FADED, marker="o", markersize=6,
-                       lw=1.5, alpha=0.45, label="Multivariate / TFx-adj. (n.s.)"),
+                       lw=1.5, alpha=0.45, label="TFx + depth adj. (n.s.)"),
             ]
         # Below the axis: at the side the legend covered the P values of the top row.
         ax.legend(handles=legend_elements, fontsize=7, loc="upper center", ncol=2,

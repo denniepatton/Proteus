@@ -213,7 +213,7 @@ pairs actually used; missing observations are never counted as abstentions.
   J against RNA activity, on one of two sources
   (`comparators.activity_cut`), recorded for every call in
   `Benchmarking_Patient/COMPLETE/activity_cuts.tsv` (method, calibration
-  source, cohort, gene set, threshold, J, observations, whether evaluation
+  source, view, cohort, gene set, threshold, J, observations, whether evaluation
   labels were used):
   - *Independent development calibration*: Proteus, its trained ablations and
     the XGBoost models take one transcriptome-wide threshold each, from the
@@ -223,8 +223,10 @@ pairs actually used; missing observations are never counted as abstentions.
     is applied unchanged to CRPC-WCDT and BLCA-RA and to every gene set.
   - *Evaluation-derived, optimistic*: APEX, the EPIC-Seq scores, `kNN_cfDNA`
     and `TrainingMean` have no development-cohort predictions. Each takes
-    the threshold that maximises J within the evaluation cohort and gene set
-    being scored, on the evaluation observations themselves. This uses the
+    the threshold that maximises J within the evaluation cohort, gene set
+    and model view. Confusion panels and bootstrap estimates use the same
+    finite pairs before abstention. COMPLETE includes ablations and
+    TrainingMean; SUBSET activity calls exclude both. This uses the
     evaluation labels and is deliberately favourable to these methods.
 - **Uncertainty-informed Proteus** classifies with the same predictive-mean
   threshold as Proteus and withholds a call where |AOR| ≤ 2; the calls it
@@ -279,9 +281,19 @@ pairs actually used; missing observations are never counted as abstentions.
   at BH-adjusted P < 0.05 and |log2FC| > 1 (`estimands.DE_PADJ`,
   `DE_ABS_LFC`), in filters, volcano colours and lines, counts and legends.
   Result tables list every tested gene.
-- **Preranked GSEA** ranks every gene with a finite moderated t statistic
-  against the Hallmark and shortlist sets; a set is significant at GSEA's
-  FDR q < 0.05 (`estimands.GSEA_FDR`), with no further correction.
+- **CRPC-UW** (`Discovery_Patient/CRPC-UW/`): `expression ~ subtype + TFx + depth`.
+  At the default TFx minimum, ARPC (reference) contributes 23 libraries
+  from 13 patients and NEPC 5 from 5; mixed phenotypes are excluded.
+  TFx and depth match exact library IDs. Weighted `duplicateCorrelation`
+  estimates within-patient correlation; `lmFit` uses the same patient
+  blocks and weights with that correlation, not patient fixed effects.
+  Positive effects favour NEPC. `limma_DE_NEPC_vs_ARPC_adjusted_tfx_depth.tsv`
+  includes the consensus correlation, rank and residual degrees of freedom.
+- **Preranked GSEA** takes all finite moderated t statistics from each
+  primary volcano's fit, without a DE significance cut. Positive NES
+  means enrichment in NEPC or PT. Hallmark and shortlist are separate
+  permutation runs and FDR families even in the combined panel
+  (`GSEA_adjusted_tfx_depth/`); use GSEA's FDR q < 0.05 without further correction.
 - **Paired cycle 1 / end-stage expression** (`paired_visits.py`,
   `Validation_Patient/CRPC-RA/CRPC-RA_Pluvicto-vs-Untreated/Pluvicto_pharmacodynamics/paired_variants/`).
   The primary analysis is the patient-blocked fit adjusted for tumor
@@ -289,31 +301,41 @@ pairs actually used; missing observations are never counted as abstentions.
   `expression ~ patient + visit + TFx + depth`, with cycle 1 as reference:
   the visit coefficient is the end-stage minus cycle 1 change (contrast
   `Death-C1`, labelled PT − C1 in panels), positive where expression is
-  higher at end stage. Eight patients give 16 libraries, a design of rank 11
-  and 5 residual degrees of freedom; the run stops if the fit differs.
+  higher at PT (end-stage rapid autopsy). Patient fixed effects isolate
+  within-patient change from pretreatment C1, adjusting for changes in TFx
+  and depth. These treatment-associated changes do not establish causal
+  pharmacodynamic effects. Eight patients give 16 libraries, rank 11
+  and 5 residual degrees of freedom.
   GSEA is run on this fit alone (`GSEA_adjusted_tfx_depth/`). Sensitivity
   variants, each a table and a volcano with counts at the manuscript and
   alternative thresholds in `variant_summary.tsv`: `standard` (no
   covariate), `adjusted_tfx`, `adjusted_depth`, `treat` (TREAT test of
-  |log2FC| > log2 1.2), `reliability_weighted` and `reliable_genes` (false
-  discovery budget weighted by, or testing restricted to, held-out gene
-  accuracy). Also written: the samples and covariates of the fit
-  (`paired_sample_metadata.tsv`), each covariate's influence, a global
-  sign-flip test, and agreement of the changes with the tumor RNA
-  difference between treated and untreated end-stage patients
-  (`tissue_direction*`).
+  |log2FC| > log2 1.2). `paired_sample_metadata.tsv` lists the libraries
+  and covariates. `tissue_direction*` compares `adjusted_tfx_depth` effects
+  with the treated versus untreated end-stage tumor RNA difference.
+  The separate global sign-flip diagnostic uses raw paired differences.
 - **Paired panels** (`paired_c1-death-rna/`): cycle 1 and end-stage
   predictions with the end-stage tumor RNA for ARG.10, NE.10, CCP.31, FOLH1,
   AR, ASCL1, DLL3, INSM1, KLK3, HES6, SCG2, SERPINA3, STEAP1, KLK2, ONECUT2,
-  TPBG, TMPRSS2, STEAP2, PSCA, TBX3 and EGFR, with exact paired Wilcoxon
+  TPBG, TMPRSS2, STEAP2, PSCA, TBX3, EGFR, RAP1GAP, ARHGEF10L, VSTM2L,
+  SMAD6, ARHGEF16, CDH1, CASZ1, SETBP1 and TMCO4, with exact paired Wilcoxon
   tests on the raw values. The same genes are followed in
   `paired_change_*.tsv`, which report each change beside the change in
   tumor fraction and depth and with each pair left out.
+- **Baseline drug targets** (`Discovery_Patient/CRPC-Pluvicto/drug-target_boxes.pdf`):
+  horizontal boxes show predictive means in log2(CPM+1) for all 120 C1
+  libraries for FOLH1, KLK3, CD276, TACSTD2, DLL3 and CEACAM5. Filled
+  points are retained; hollow points abstain (|AOR| ≤ `--aor_threshold`,
+  default 2). Both contribute to the boxes.
 - **Survival** (CRPC-Pluvicto, cycle 1): one Cox model per Hallmark pathway
-  and per shortlist signature on its ssGSEA ES, unadjusted and adjusted for
-  cycle 1 tumor fraction, covariates scaled to unit s.d.; BH q over the 50
-  pathways. Proportional hazards are tested per term and jointly
-  (`ph_global_p`). Kaplan–Meier panels are median splits for display and
+  and per shortlist signature on its ssGSEA ES, unadjusted and jointly
+  adjusted (`OS ~ score + TFx + depth`) using both covariates from the
+  selected C1 library. Effects are per SD, with BH correction within each
+  score family and model. Proportional hazards are tested per term
+  (`ph_p`, `ph_tfx_p`, `ph_depth_p`) and jointly (`ph_global_p`).
+  The lowest and highest adjusted HRs select the same rows for the combined
+  and adjusted-only forests. Kaplan–Meier panels use the adjusted screen
+  plus prespecified pathways, show median splits for display and
   list their patients and events in `km_<family>_denominators.tsv`.
 
 ## Running the analyses
@@ -363,7 +385,10 @@ directory: `--group Benchmarking_Patient --bootstrap_draws 50 --results_dir /tmp
 - **Missing inputs.** An input that does not exist is announced once in a
   banner, the outputs that need it are skipped, the run continues, and every
   missing file is listed at the end with the analyses that wanted it.
-- **Resume.** A group's panels are skipped when its directory exists; pass
+- **Resume.** The three patient groups check their run manifests for
+  changed primary inputs and settings, including DE designs, results and
+  enrichment outputs where applicable. A refit always regenerates GSEA.
+  Other groups skip existing panel directories; pass
   `--overwrite` to redraw them. `--overwrite` does not delete outputs that
   the current code no longer writes, so use a fresh `--results_dir` for a
   clean tree. Each bootstrap sub-analysis records `DONE.json` with a
@@ -404,7 +429,7 @@ cache/                      pivoted prediction matrices, keyed by file identity
 | CRPC-RA / Pluvicto pairs | `Validation_Patient/CRPC-RA/CRPC-RA_Pluvicto-vs-Untreated/`: `pair_audit.tsv`, `paired_patient_map.tsv`, `paired_change_in_tumor_fraction_and_depth.pdf`, `paired_change_*.tsv`, `paired_c1-death-rna/`, `Pluvicto_pharmacodynamics/paired_variants/` |
 | CUP: matched RNA, activity ROC, IHC markers, programs | `Validation_Patient/CUP/` |
 | Gene architecture, specimen effects, leave-one-cohort-out | `Validation_Patient/{GeneArchitecture,SpecimenEffects,LeaveCohortOut}/` |
-| CRPC-UW: ARPC against NEPC differential expression and GSEA, phenotype panel, NE detection | `Discovery_Patient/CRPC-UW/`, `Discovery_Patient/NEPC_Detection_ROC/` |
+| CRPC-UW: NEPC minus ARPC differential expression and GSEA, phenotype panel, NE detection | `Discovery_Patient/CRPC-UW/`, `Discovery_Patient/NEPC_Detection_ROC/` |
 | CRPC-Pluvicto cycle 1: signature scores and survival | `Discovery_Patient/CRPC-Pluvicto/ProgramScores/`, `survival/` |
 
 ## Code map

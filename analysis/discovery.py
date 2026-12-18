@@ -17,6 +17,7 @@ from analysis.analysis_utils import (
     load_holdout_predictions_proteus_full,
     load_palette,
     load_subtypes,
+    mdn_activity_odds_ratio_wide,
     PROJECT_ROOT,
     STANDARD_GENE_SETS,
 )
@@ -26,7 +27,7 @@ from analysis.pipeline_config import (
     DISCOVERY_PROTEUS_PATHS,
     VALIDATION_PATIENT_HOLDOUT_PATHS,
 )
-from analysis.plot_utils import roc_gene_calling, sample_expression_kde, single_heatmap
+from analysis.plot_utils import drug_target_boxes, roc_gene_calling, sample_expression_kde, single_heatmap
 from analysis.common import (
     compute_score_roc_curve,
     filter_prediction_bundle_to_samples,
@@ -42,7 +43,8 @@ from analysis.common import (
     should_skip_section,
     write_run_manifest,
 )
-from analysis.differential_expression import load_shortlist_sets, run_weighted_limma_suite
+from analysis.cohorts import load_wgs_depth
+from analysis.differential_expression import load_shortlist_sets, run_uw_de
 from analysis.pam50 import run_pam50_analysis
 from analysis.pluvicto import (
     score_pluvicto_programs,
@@ -170,18 +172,21 @@ def _run_discovery_cohort(
         )
         # --- Limma DE + GSEA: ARPC vs NEPC for CRPC-UW ---
         if cohort == "CRPC-UW" and sub_dict is not None and subtypes_df is not None:
-            run_weighted_limma_suite(
-                pred,
-                subtypes_df[["subtype"]],
-                model_out,
-                args.overwrite,
-                bundle=analysis_data,
-            )
+            metadata = subtypes_df.assign(depth=load_wgs_depth().loc[cohort])
+            run_uw_de(pred, metadata, model_out, analysis_data)
 
         # --- CRPC-Pluvicto: baseline-only split analyses ---
         if is_pluvicto_discovery_cohort(cohort):
+            targets = ["FOLH1", "KLK3", "CD276", "TACSTD2", "DLL3", "CEACAM5"]
+            aor = mdn_activity_odds_ratio_wide(*[
+                analysis_data[key].loc[targets, pred.columns]
+                for key in ("p0_wide", "pi_gamma_wide", "pi_normal_wide")
+            ])
+            drug_target_boxes(pred.loc[targets], aor, os.path.join(model_out, "drug-target_boxes"))
             hallmark_scores, shortlist_scores = score_pluvicto_programs(pred, model_out)
-            run_pluvicto_survival(pred, hallmark_scores, shortlist_scores, model_out, args.overwrite, args.minimum_tfx)
+            if subtypes_df is None:
+                raise ValueError("Pluvicto survival requires combined C1 TFx metadata")
+            run_pluvicto_survival(pred, hallmark_scores, shortlist_scores, model_out, True, subtypes_df)
 
 
 _NEPC_ROC_COHORTS: Tuple[str, ...] = ("CRPC-WCDT", "CRPC-UW", "CRPC-RA")
@@ -574,7 +579,6 @@ def run_patient_discovery(args: argparse.Namespace) -> None:
         return
 
     out_dir = section_results_dir("Discovery_Patient")
-    write_run_manifest("Discovery_Patient", out_dir, args)
     # Default: iterate over all discovery cohorts
     for cohort, subtype_label in _DISCOVERY_COHORTS:
         print(f"\n  ── Cohort: {cohort} ──")
@@ -587,5 +591,6 @@ def run_patient_discovery(args: argparse.Namespace) -> None:
 
     _run_nepc_detection_roc(out_dir, args)
     _run_crpc_uw_phenotype_panel(out_dir, args)
+    write_run_manifest("Discovery_Patient", out_dir, args)
 
     print("\n  Done")

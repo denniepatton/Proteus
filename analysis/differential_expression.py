@@ -11,10 +11,10 @@ import pandas as pd
 from analysis.analysis_utils import ensure_dir, PROJECT_ROOT
 from analysis.enrichment_utils import convert_entrez_gmt as _convert_entrez_gmt, load_gmt as _load_gmt
 from analysis.plot_utils import enrichment_dot_plot, volcano_plot
-from analysis.common import maybe, require_existing_path
+from analysis.common import require_existing_path
 from analysis.estimands import DE_ABS_LFC, DE_PADJ, GSEA_FDR
 
-__all__ = ['GSEA_HALLMARK_GMT', 'fit_limma', 'run_gsea', 'load_shortlist_sets', 'precision_weights', 'run_weighted_limma_suite']
+__all__ = ['GSEA_HALLMARK_GMT', 'fit_limma', 'run_gsea', 'load_shortlist_sets', 'precision_weights', 'run_uw_de']
 
 
 # GMT files for GSEA
@@ -29,7 +29,6 @@ _ENTREZ_SYMBOL_OVERRIDES: Dict[str, str] = {
 def run_gsea(
     de_results: pd.DataFrame,
     out_dir: str,
-    overwrite: bool,
     contrast: str = "NEPC-ARPC",
     tag: str = "",
 ) -> None:
@@ -66,26 +65,23 @@ def run_gsea(
     hallmark_out = ensure_dir(os.path.join(gsea_out, "Hallmark"))
     hallmark_tsv = os.path.join(hallmark_out, f"gsea_hallmark_results{tag}.tsv")
 
-    if overwrite or not os.path.exists(hallmark_tsv):
-        res_h = gp.prerank(
+    def enrich(sets, directory, minimum, path):
+        result = gp.prerank(
             rnk=rank_series,
-            gene_sets=hallmark_sets,
-            outdir=hallmark_out,
-            min_size=10,
+            gene_sets=sets,
+            outdir=directory,
+            min_size=minimum,
             max_size=500,
             permutation_num=1000,
             seed=42,
             no_plot=True,
             verbose=False,
         )
-        res_h_df = res_h.res2d
-        res_h_df.to_csv(hallmark_tsv, sep="\t", index=False)
-        print("    Hallmark GSEA results saved")
-    else:
-        res_h_df = pd.read_csv(hallmark_tsv, sep="\t")
+        result.res2d.to_csv(path, sep="\t", index=False)
+        return result.res2d
 
-    # Enrichment dot plot
-    maybe(enrichment_dot_plot, overwrite, res_h_df,
+    res_h_df = enrich(hallmark_sets, hallmark_out, 10, hallmark_tsv)
+    enrichment_dot_plot(res_h_df,
            os.path.join(hallmark_out, "enrichment_dotplot_hallmark"),
            contrast_name=contrast, title="GSEA Hallmark Pathways")
 
@@ -110,35 +106,15 @@ def run_gsea(
         shortlist_out = ensure_dir(os.path.join(gsea_out, "Shortlist"))
         shortlist_tsv = os.path.join(shortlist_out, f"gsea_shortlist_results{tag}.tsv")
 
-        if overwrite or not os.path.exists(shortlist_tsv):
-            res_s = gp.prerank(
-                rnk=rank_series,
-                gene_sets=converted_sets,
-                outdir=shortlist_out,
-                min_size=3,
-                max_size=500,
-                permutation_num=1000,
-                seed=42,
-                no_plot=True,
-                verbose=False,
-            )
-            res_s_df = res_s.res2d
-            res_s_df.to_csv(shortlist_tsv, sep="\t", index=False)
-            print("    Shortlist GSEA results saved")
-        else:
-            res_s_df = pd.read_csv(shortlist_tsv, sep="\t")
-
-        # Enrichment dot plot
-        maybe(enrichment_dot_plot, overwrite, res_s_df,
+        res_s_df = enrich(converted_sets, shortlist_out, 3, shortlist_tsv)
+        enrichment_dot_plot(res_s_df,
                os.path.join(shortlist_out, "enrichment_dotplot_shortlist"),
                contrast_name=contrast,
                title="GSEA: ARG.10 / NE.10 / CCP.31")
 
         combined_out = ensure_dir(os.path.join(gsea_out, "Hallmark_Shortlist"))
         combined_df = pd.concat([res_h_df, res_s_df], axis=0, ignore_index=True)
-        maybe(
-            enrichment_dot_plot,
-            overwrite,
+        enrichment_dot_plot(
             combined_df,
             os.path.join(combined_out, "enrichment_dotplot_hallmark_shortlist"),
             contrast_name=contrast,
@@ -154,75 +130,6 @@ def run_gsea(
             print(f"      {row.get(term_col, '?')}: "
                   f"NES={float(row.get(nes_col, float('nan'))):.3f}, "
                   f"FDR={float(row.get(fdr_col, float('nan'))):.3g}")
-
-
-def _run_limma_de(
-    pred_wide: pd.DataFrame,
-    subtypes_df: pd.DataFrame,
-    out_dir: str,
-    overwrite: bool,
-    contrast: str = "NEPC-ARPC",
-    padj_thresh: float = DE_PADJ,
-    lfc_thresh: float = DE_ABS_LFC,
-    tag: str = "",
-    weights_wide: Optional[pd.DataFrame] = None,
-    apply_expression_filter: bool = True,
-) -> Optional[pd.DataFrame]:
-    """Run a two-group limma-trend fit of one matrix via rpy2 and draw its volcano."""
-    prepared = _prepare_limma_inputs(
-        pred_wide,
-        subtypes_df,
-        contrast,
-        weights_wide=weights_wide,
-        apply_expression_filter=apply_expression_filter,
-    )
-    if prepared is None:
-        return None
-
-    expr = prepared["expr"]
-    groups = prepared["groups"]
-    groups_in_contrast = prepared["groups_in_contrast"]
-    counts = {group_name: int((groups == group_name).sum()) for group_name in groups_in_contrast}
-    print(
-        f"    limma-trend DE: {' vs '.join(f'{counts[g]} {g}' for g in groups_in_contrast)} "
-        f"({expr.shape[0]} genes)"
-    )
-
-    de_results = _execute_limma_de(
-        expr,
-        groups,
-        contrast,
-        weights=prepared["weights"],
-    )
-
-    contrast_tag = contrast.replace("-", "_vs_")
-    de_path = os.path.join(out_dir, f"limma_DE_{contrast_tag}{tag}.tsv")
-    de_results.to_csv(de_path, sep="\t")
-    print("    DE results saved")
-
-    maybe(
-        volcano_plot,
-        overwrite,
-        de_results,
-        os.path.join(out_dir, f"volcano_{contrast_tag}{tag}"),
-        padj_thresh=padj_thresh,
-        lfc_thresh=lfc_thresh,
-        contrast_name=contrast,
-    )
-
-    sig = de_results[
-        (de_results["adj.P.Val"] < padj_thresh)
-        & (de_results["logFC"].abs() > lfc_thresh)
-    ]
-    n_up = int((sig["logFC"] > 0).sum())
-    n_down = int((sig["logFC"] < 0).sum())
-    print(
-        f"    DE summary: {len(sig)} significant genes "
-        f"({n_up} {groups_in_contrast[0]}-up, {n_down} {groups_in_contrast[1]}-up) "
-        f"at padj<{padj_thresh}, |logFC|>{lfc_thresh}"
-    )
-
-    return de_results
 
 
 def _normalize_precision_weight_matrix(
@@ -291,71 +198,6 @@ def _raw_precision_weights_from_ci_width(
     return pd.DataFrame(raw_values, index=width.index, columns=width.columns)
 
 
-def run_weighted_limma_suite(
-    expr_wide: pd.DataFrame,
-    subtypes_df: pd.DataFrame,
-    out_dir: str,
-    overwrite: bool,
-    *,
-    bundle: Dict[str, Any],
-    contrast: str = "NEPC-ARPC",
-) -> None:
-    """Two-group limma-trend and preranked GSEA of predicted means, unweighted and with the precision weights.
-
-    The design holds the two groups of ``contrast`` only. The weighted fit
-    uses (1 / PI90 width)^2 per gene and sample, scaled to mean 1.
-    """
-    print("    limma design: two-group contrast; TFx is not included as a covariate")
-    print("    limma empirical Bayes: trend=TRUE, robust=TRUE")
-    print("    limma precision weights: the model's uncertainty surfaces")
-
-    raw_ci90_weights = _raw_precision_weights_from_ci_width(bundle.get("ci_lo_wide"), bundle.get("ci_hi_wide"))
-
-    de_expr = _run_limma_de(
-        expr_wide,
-        subtypes_df,
-        out_dir,
-        overwrite,
-        contrast=contrast,
-        tag="_mean_unweighted",
-        weights_wide=None,
-        apply_expression_filter=True,
-    )
-    if de_expr is not None:
-        run_gsea(
-            de_expr,
-            out_dir,
-            overwrite,
-            contrast=contrast,
-            tag="_mean_unweighted",
-        )
-
-    print("    limma weight normalization: mean-1 (unclipped)")
-    unclipped_weights = _normalize_precision_weight_matrix(raw_ci90_weights)
-    if unclipped_weights is None:
-        print("    [skip] limma weighted_ci90_unclipped: precision weights unavailable")
-    else:
-        tag = "_mean_weighted_ci90_unclipped"
-        de_expr = _run_limma_de(
-            expr_wide,
-            subtypes_df,
-            out_dir,
-            overwrite,
-            contrast=contrast,
-            tag=tag,
-            weights_wide=unclipped_weights,
-            apply_expression_filter=True,
-        )
-        if de_expr is not None:
-            run_gsea(
-                de_expr,
-                out_dir,
-                overwrite,
-                contrast=contrast,
-                tag=tag,
-            )
-
-
 def _prepare_limma_inputs(
     pred_wide: pd.DataFrame,
     subtypes_df: pd.DataFrame,
@@ -381,6 +223,8 @@ def _prepare_limma_inputs(
         raise ValueError(f"Contrast must be 'GroupA-GroupB', got: {contrast}")
     required_groups = set(groups_in_contrast)
 
+    if not pred_wide.columns.is_unique or not subtypes_df.index.is_unique:
+        raise ValueError("limma requires unique library identifiers in predictions and metadata")
     valid = subtypes_df[subtypes_df["subtype"].isin(required_groups)]
     common = [sample for sample in pred_wide.columns if sample in valid.index]
 
@@ -466,6 +310,7 @@ def _execute_limma_de(
     *,
     weights: Optional[pd.DataFrame] = None,
     block: Optional[Sequence[str]] = None,
+    repeated_patient: Optional[Sequence[str]] = None,
     covariates: Optional[pd.DataFrame] = None,
     treat_lfc: Optional[float] = None,
     bridge: Optional[Tuple[Any, Any, Any]] = None,
@@ -482,14 +327,18 @@ def _execute_limma_de(
         r_block = ro.NULL if block is None else ro.StrVector([str(value) for value in block])
         r_covariates = ro.NULL if covariates is None else ro.conversion.get_conversion().py2rpy(covariates)
         r_treat = ro.NULL if treat_lfc is None else float(treat_lfc)
-        de_r = ro.globalenv["run_limma_de"](r_expr, r_groups, contrast, r_weights, r_block, r_covariates, r_treat)
+        r_patient = ro.NULL if repeated_patient is None else ro.StrVector(list(repeated_patient))
+        de_r = ro.globalenv["run_limma_de"](r_expr, r_groups, contrast, r_weights, r_block, r_covariates, r_treat, r_patient)
         de_results = ro.conversion.get_conversion().rpy2py(de_r)
     return pd.DataFrame(de_results)
 
 
-def precision_weights(bundle: Mapping[str, Any]) -> Optional[pd.DataFrame]:
-    """The observation weights of the weighted fits: (1 / PI90 width)^2, scaled to mean 1; None without intervals."""
-    return _normalize_precision_weight_matrix(_raw_precision_weights_from_ci_width(bundle.get("ci_lo_wide"), bundle.get("ci_hi_wide")))
+def precision_weights(bundle: Mapping[str, Any]) -> pd.DataFrame:
+    """Observation weights: (1 / PI90 width)^2, scaled to mean 1."""
+    weights = _normalize_precision_weight_matrix(_raw_precision_weights_from_ci_width(bundle.get("ci_lo_wide"), bundle.get("ci_hi_wide")))
+    if weights is None:
+        raise ValueError("Weighted limma requires finite, positive PI90 widths")
+    return weights
 
 
 def fit_limma(
@@ -499,6 +348,7 @@ def fit_limma(
     *,
     weights_wide: Optional[pd.DataFrame] = None,
     block_column: Optional[str] = None,
+    repeated_patient_column: Optional[str] = None,
     covariate_columns: Sequence[str] = (),
     treat_lfc: Optional[float] = None,
 ) -> Optional[pd.DataFrame]:
@@ -517,10 +367,39 @@ def fit_limma(
         covariates = sample_table.loc[prepared["common_samples"], list(covariate_columns)].astype(float)
         if not np.isfinite(covariates.to_numpy()).all():
             raise ValueError(f"limma covariates {list(covariate_columns)} must be finite for every sample of the contrast.")
+    patients = None
+    if repeated_patient_column is not None:
+        patients = sample_table.loc[prepared["common_samples"], repeated_patient_column]
+        if patients.isna().any() or patients.eq("").any():
+            raise ValueError("Missing patient ID for a repeated-measures sample")
     return _execute_limma_de(
         prepared["expr"], prepared["groups"], contrast, weights=prepared["weights"], block=prepared["blocks"],
-        covariates=covariates, treat_lfc=treat_lfc,
+        covariates=covariates, treat_lfc=treat_lfc, repeated_patient=patients,
     )
+
+
+def run_uw_de(pred: pd.DataFrame, metadata: pd.DataFrame, out_dir: str, bundle: Mapping[str, Any]) -> None:
+    """Between-patient NEPC effect with correlated libraries from the same patient."""
+    samples = metadata.loc[pred.columns]
+    samples = samples.loc[samples["subtype"].isin(["ARPC", "NEPC"])].copy()
+    samples["patient"] = samples.index.str.split("_").str[0]
+    for subtype, group in samples.groupby("subtype"):
+        print(f"    {subtype}: {len(group)} libraries from {group['patient'].nunique()} patients")
+    contrast = "NEPC-ARPC"
+    result = fit_limma(
+        pred, samples, contrast, weights_wide=precision_weights(bundle),
+        repeated_patient_column="patient", covariate_columns=("tfx", "depth"),
+    )
+    if result is None:
+        return
+    if not (result["design_rank"].eq(4) & result["df_residual"].eq(len(samples) - 4)).all():
+        raise ValueError("Unexpected CRPC-UW design rank or residual degrees of freedom")
+    significant = (result["adj.P.Val"] < DE_PADJ) & (result["logFC"].abs() > DE_ABS_LFC)
+    print(f"    CRPC-UW: rank 4, consensus correlation {result['consensus_correlation'].iloc[0]:.6g}, "
+          f"{significant.sum()} significant genes of {len(result)}")
+    result.to_csv(os.path.join(out_dir, "limma_DE_NEPC_vs_ARPC_adjusted_tfx_depth.tsv"), sep="\t")
+    volcano_plot(result, os.path.join(out_dir, "volcano_NEPC_vs_ARPC_adjusted_tfx_depth"), contrast_name=contrast)
+    run_gsea(result, out_dir, contrast=contrast, tag="_adjusted_tfx_depth")
 
 
 def load_shortlist_sets() -> Dict[str, List[str]]:

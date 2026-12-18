@@ -49,7 +49,6 @@ from analysis.common import (
     prepare_proteus_analysis_bundle,
     require_existing_path,
     require_relative_input_path,
-    results_root,
     warn_missing_input,
     write_table,
 )
@@ -132,6 +131,15 @@ _CRPC_RA_PLUVICTO_PAIRED_FEATURES: Tuple[str, ...] = (
     "PSCA",
     "TBX3",
     "EGFR",
+    "RAP1GAP",
+    "ARHGEF10L",
+    "VSTM2L",
+    "SMAD6",
+    "ARHGEF16",
+    "CDH1",
+    "CASZ1",
+    "SETBP1",
+    "TMCO4",
 )
 
 
@@ -1636,5 +1644,5 @@ def run_crpc_ra_pluvicto_vs_untreated_analysis(
     run_paired_variants(
         combined_pred, combined_meta, variants_out,
         contrast="Death-C1", block_column="patient_id", weights=precision_weights(combined_bundle),
-        covariates=("tfx", "depth"), tissue_change=tissue_change, cache_dir=results_root() / "cache",
+        covariates=("tfx", "depth"), tissue_change=tissue_change,
     )

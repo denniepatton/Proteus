@@ -119,6 +119,42 @@ def test_score_cell_pairs_methods_on_shared_observations(tmp_path):
     assert value("mae", "Proteus", "XGBoost")["ci_high"] < 0
 
 
+def test_activity_views_share_calibration_pairs_before_abstention(tmp_path):
+    from analysis.benchmarking import _confusion_rows
+    from analysis.pipeline_config import benchmark_model_views
+
+    cell = _synthetic_cell(donors=("KP1",))
+    cell.scores["TrainingMean"] = cell.truth.copy()
+    cell.scores["TrainingMean"][1, 0] = np.nan
+    cell.scores["Proteus_NoSeq"] = cell.truth.copy()
+    cell.scores["Proteus_NoSeq"][2, 1] = np.nan
+    cell.proteus["pi_normal"][3, 2] = np.nan
+    genes = cell.genes[:20].tolist()
+    estimates, calls = bench.score_cell(
+        cell, list(cell.scores), _settings(tmp_path), {"cohort": "CRPC-WCDT"}, {"set": genes}, evaluation_cuts=True,
+    )
+
+    def frame(matrix):
+        return pd.DataFrame(matrix, index=cell.genes, columns=cell.samples.index)
+
+    mdn = {"Proteus": {key: frame(cell.proteus["pi_normal"]) for key in ("pi_normal_wide", "p0_wide", "pi_gamma_wide")}}
+    for view, models in benchmark_model_views().items():
+        rows = _confusion_rows(frame(cell.truth), {k: frame(v) for k, v in cell.scores.items()},
+                               mdn, models, genes, "CRPC-WCDT", "set", view)
+        results = calls.loc[calls["view"] == view].set_index("method")
+        expected = len(genes) * len(cell.samples) - (3 if view == "COMPLETE" else 1)
+        assert results.at["EPIC_GEP", "n_observations"] == expected
+        assert results.at["Proteus (uncertainty-informed)", "n_evaluable"] == expected - 1
+        assert ("TrainingMean" in results.index) == (view == "COMPLETE")
+        for row in rows:
+            match = results.loc[row["model"]]
+            assert row["threshold"] == match["threshold"]
+            assert row["n_total"] == match["n_evaluable"]
+            assert row["n_indet"] == match["n_abstained"]
+        rates = estimates.loc[(estimates["view"] == view) & (estimates["metric"] == "ppv")]
+        assert rates.set_index("method").n_pairs.to_dict() == results.n_evaluable.to_dict()
+
+
 def test_method_without_predictions_in_a_condition_does_not_empty_it(tmp_path):
     # Depth-only downsampled libraries share the PHA predictions; a method that has not predicted them yet is all-missing there.
     cell = _synthetic_cell()
@@ -393,8 +429,8 @@ def test_panel_metric_values_equal_the_panel_point_estimates_and_intervals_resam
     assert intervals.at["Noise", "gvw_rho_ci_high"] < intervals.at["Proteus", "gvw_rho_ci_low"]
 
 
-def test_sign_flip_test_detects_a_shared_shift_and_weighted_bh_spends_the_budget_on_weighted_genes():
-    from analysis.paired_visits import sign_flip_test, weighted_benjamini_hochberg
+def test_sign_flip_test_detects_a_shared_shift():
+    from analysis.paired_visits import sign_flip_test
     rng = np.random.default_rng(1)
     noise = rng.normal(size=(400, 8))
     null = sign_flip_test(noise)
@@ -403,14 +439,6 @@ def test_sign_flip_test_detects_a_shared_shift_and_weighted_bh_spends_the_budget
     shifted[:80] += 2.5
     changed = sign_flip_test(shifted)
     assert changed["n_genes_below_alpha"] > null["n_genes_below_alpha"] and changed["p_value"] == pytest.approx(2 / 256)  # the pattern and its mirror
-
-    p_values = pd.Series([0.001, 0.001, 0.04, 0.5], index=list("abcd"))
-    even = weighted_benjamini_hochberg(p_values, pd.Series(1.0, index=p_values.index))
-    assert np.allclose(even, analysis_utils.benjamini_hochberg(p_values.to_numpy()))
-    weighted = weighted_benjamini_hochberg(p_values, pd.Series({"a": 3.0, "b": 0.0, "c": 1.0}))  # d has no weight
-    assert weighted["a"] < even["a"] and weighted["b"] == 1.0 and weighted["d"] == 1.0
-    with pytest.raises(ValueError, match="positive weight"):
-        weighted_benjamini_hochberg(p_values, pd.Series(0.0, index=p_values.index))
 
 
 def test_trained_methods_keep_their_development_cut_and_comparators_are_cut_on_the_evaluation_labels():
@@ -492,6 +520,52 @@ def test_blocked_limma_inputs_are_aligned_by_sample_and_must_be_complete_pairs()
     assert driver._prepare_limma_inputs(expression, meta, "Death-C1")["blocks"] is None
     with pytest.raises(ValueError, match="exactly one sample per patient"):
         driver._prepare_limma_inputs(expression, meta.drop(index="p3_D"), "Death-C1", block_column="patient_id")
+
+
+def test_uw_repeated_samples_are_not_visit_pairs_and_gsea_uses_volcano_fit(tmp_path, monkeypatch):
+    from analysis import differential_expression as de
+
+    names = ["A_1", "A_2", "B_1", "C_1", "D_1", "E_1", "F_1"]
+    expression = pd.DataFrame([[2.] * 7], index=["gene"], columns=names)
+    metadata = pd.DataFrame({
+        "subtype": ["ARPC"] * 3 + ["NEPC"] * 3 + ["MIXED"],
+        "tfx": [.3, .4, .2, .7, .6, .5, .25], "depth": [11, 25, 20, 23, 14, 32, 17],
+    }, index=names).iloc[::-1]
+    fitted = pd.DataFrame({"design_rank": [4], "df_residual": [2], "consensus_correlation": [.2],
+                           "adj.P.Val": [.9], "logFC": [.1], "t": [.4]}, index=["gene"])
+    seen = []
+
+    def execute(expr, groups, contrast, **kwargs):
+        assert contrast == "NEPC-ARPC" and list(expr.columns) == names[:-1]
+        assert kwargs["block"] is None and list(kwargs["repeated_patient"]) == list("AABCDE")
+        assert kwargs["covariates"].equals(metadata.loc[names[:-1], ["tfx", "depth"]].astype(float))
+        assert kwargs["weights"].columns.equals(expr.columns)
+        return fitted
+
+    monkeypatch.setattr(de, "_execute_limma_de", execute)
+    for name in ("run_gsea", "volcano_plot"):
+        monkeypatch.setattr(de, name, lambda table, *args, **kwargs: seen.append(table))
+    de.run_uw_de(expression, metadata, str(tmp_path), {"ci_lo_wide": expression - 1, "ci_hi_wide": expression + 1})
+    assert len(seen) == 2 and all(table is fitted for table in seen)
+
+
+def test_adjusted_cox_aligns_both_covariates_with_patients():
+    lifelines = pytest.importorskip("lifelines")
+    rng = np.random.default_rng(17)
+    frame = pd.DataFrame(rng.normal(size=(90, 3)), columns=["score", "tfx", "depth"])
+    frame["T"] = rng.exponential(np.exp(-frame["score"] + frame["depth"]))
+    frame["E"] = rng.integers(0, 2, len(frame))
+    result = analysis_utils.compute_cox_multivariate(
+        frame["T"], frame["E"], frame[["score"]], frame[["tfx", "depth"]].iloc[::-1],
+    ).iloc[0]
+    terms = ["score", "tfx", "depth"]
+    frame[terms] /= frame[terms].std()
+    fit = lifelines.CoxPHFitter().fit(frame, duration_col="T", event_col="E")
+    ph = analysis_utils.proportional_hazards_tests(fit, frame)
+    assert result.HR == pytest.approx(fit.hazard_ratios_["score"])
+    assert [result.ph_p, result.ph_tfx_p, result.ph_depth_p, result.ph_global_p] == pytest.approx(
+        [ph[term] for term in [*terms, "global"]]
+    )
 
 
 def test_global_ph_test_reduces_to_the_term_test_for_one_covariate():

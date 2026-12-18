@@ -230,7 +230,7 @@ def warn_substituted_input(description: str, missing: Path, stand_in: Path, note
 
 # Bumped whenever a bootstrap sub-analysis changes what it computes, so that outputs
 # of an older definition are never mistaken for current ones on resume.
-ANALYSIS_VERSION = "2026-revision-6"
+ANALYSIS_VERSION = "2026-revision-7"
 CALL_GENE_SETS = ("CancerSurfaceome", "DruggableGenome_Tier1")
 
 
@@ -242,6 +242,7 @@ class RunSettings:
     seed: int
     n_workers: int
     overwrite: bool = False
+    minimum_tfx: float = 0.05
 
     @property
     def cache_dir(self) -> Path:
@@ -257,7 +258,7 @@ def run_settings(args: argparse.Namespace) -> RunSettings:
     """Settings of the bootstrap sub-analyses for this command-line run."""
     return RunSettings(
         results_dir=results_root(), n_draws=args.bootstrap_draws, seed=args.bootstrap_seed,
-        n_workers=args.n_workers, overwrite=args.overwrite,
+        n_workers=args.n_workers, overwrite=args.overwrite, minimum_tfx=args.minimum_tfx,
     )
 
 
@@ -297,7 +298,7 @@ def input_fingerprint(paths: Iterable[Path], settings: RunSettings, section: str
             files.append([str(path), None, None])
     payload = {
         "section": section, "code": ANALYSIS_VERSION, "n_draws": settings.n_draws, "seed": settings.seed,
-        "aor_bound": aor_bound(), "files": files,
+        "aor_bound": aor_bound(), "minimum_tfx": settings.minimum_tfx, "files": files,
     }
     return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -357,9 +358,45 @@ def require_existing_path(path: Path, *, description: str) -> Path:
     return path
 
 
+def _primary_analysis_fingerprint(section: str, args: argparse.Namespace) -> str:
+    """Keep each primary fit and its enrichment together on resume."""
+    if section == "Benchmarking_Patient":
+        from analysis.benchmark_estimates import benchmark_inputs
+
+        paths = benchmark_inputs("Patient_Estimates")
+    else:
+        discovery = section == "Discovery_Patient"
+        cohorts = ["CRPC-Pluvicto", "CRPC-UW" if discovery else "CRPC-RA"]
+        paths = [PROJECT_ROOT / "results_holdout" / "BioDVN" / cohort / "predictions_tumor.tsv" for cohort in cohorts]
+        paths.extend(PROJECT_ROOT / "labels" / f"{label}_TFX_Subtype.tsv" for label in ("Pluvicto-Combined", cohorts[1]))
+        paths.extend(PROJECT_ROOT / "reference" / name for name in (
+            "WGS_depth.tsv", "h.all.v2026.1.Hs.symbols.gmt", "gsva_genesets_shortlist.gmt",
+            "CRPC-Pluvicto_outcomes.csv" if discovery else "CRPC-RA-Pluvicto_key.tsv",
+        ))
+        paths.extend(PROJECT_ROOT / "analysis" / name for name in (
+            "limma_de.R", "differential_expression.py", "plot_utils.py",
+            "discovery.py" if discovery else "crpc_ra.py", "pluvicto.py" if discovery else "paired_visits.py",
+        ))
+        root = _section_output_path(section) / cohorts[1]
+        if not discovery:
+            root = root / "CRPC-RA_Pluvicto-vs-Untreated" / "Pluvicto_pharmacodynamics" / "paired_variants"
+        paths.extend(root.glob("limma_DE_*_adjusted_tfx_depth.tsv"))
+        paths.extend(root.glob("volcano_*_adjusted_tfx_depth.pdf"))
+        paths.extend(root.glob("GSEA_adjusted_tfx_depth/*/*_results_adjusted_tfx_depth.tsv"))
+        paths.extend(root.glob("GSEA_adjusted_tfx_depth/*/enrichment_dotplot*.pdf"))
+    return input_fingerprint(paths, run_settings(args), section)
+
+
+_PRIMARY_GROUPS = {"Benchmarking_Patient", "Validation_Patient", "Discovery_Patient"}
+
+
 def should_skip_section(section_name: str, args: argparse.Namespace) -> bool:
     out_dir = _section_output_path(section_name)
     if out_dir.exists() and not getattr(args, "overwrite", False):
+        if section_name in _PRIMARY_GROUPS:
+            manifest = out_dir / "run_manifest.json"
+            if not manifest.exists() or json.loads(manifest.read_text()).get("primary_fingerprint") != _primary_analysis_fingerprint(section_name, args):
+                return False
         print(f"  [skip] {section_name}: output exists ({out_dir}); pass --overwrite to regenerate")
         return True
     return False
@@ -594,23 +631,24 @@ def load_filtered_subtypes_for_reference(
     for source_sample in subtypes_df.index:
         source_str = str(source_sample)
         source_by_name[source_str] = source_sample
-        source_by_name[str(strip_cohort_prefix(pd.Index([source_str]), cohort)[0])] = source_sample
+        if cohort not in ("CRPC-UW", "CRPC-Pluvicto"):
+            source_by_name[str(strip_cohort_prefix(pd.Index([source_str]), cohort)[0])] = source_sample
 
     source_rows: List[Any] = []
     target_rows: List[str] = []
     for sample_name in reference_index:
         source_sample = source_by_name.get(str(sample_name))
-        if source_sample is None:
+        if source_sample is None and cohort not in ("CRPC-UW", "CRPC-Pluvicto"):
             source_sample = source_by_name.get(f"{cohort}_{sample_name}")
         if source_sample is not None:
             source_rows.append(source_sample)
             target_rows.append(str(sample_name))
 
-    if is_pluvicto:
+    if is_pluvicto or cohort == "CRPC-UW":
         matched_samples = set(target_rows)
         missing_samples = [sample for sample in reference_index if sample not in matched_samples]
         if missing_samples:
-            raise ValueError(f"Pluvicto samples absent from TFx table {resolved_label}: {missing_samples}")
+            raise ValueError(f"{cohort} samples absent from TFx table {resolved_label}: {missing_samples}")
 
     if not source_rows:
         return subtypes_df.iloc[0:0].copy()
@@ -1030,9 +1068,9 @@ def maybe_forest_plots(
 ) -> None:
     """Emit two forest-plot variants for a HR table.
 
-    Always writes the combined univariate + multivariate/TFx-adjusted plot
+    Always writes the combined univariate + multivariate/TFx- and depth-adjusted plot
     at ``{name}``. When a non-empty multivariate table is supplied, also
-    writes a multivariate/TFx-adjusted-only variant at ``{name}_mvadj`` so
+    writes a multivariate/TFx- and depth-adjusted-only variant at ``{name}_mvadj`` so
     readers can view the adjusted effects in isolation.
     """
     maybe(
@@ -1048,7 +1086,7 @@ def maybe_forest_plots(
             hr_table,
             f"{name}_mvadj",
             hr_table_mv=hr_table_mv,
-            title=f"{title} (TFx-adjusted only)",
+            title=f"{title} (TFx- and depth-adjusted only)",
             mv_only=True,
         )
 
@@ -1116,6 +1154,8 @@ def write_run_manifest(
     }
     if extra:
         manifest.update(extra)
+    if section_name in _PRIMARY_GROUPS:
+        manifest["primary_fingerprint"] = _primary_analysis_fingerprint(section_name, args)
     with open(output_path / "run_manifest.json", "w", encoding="utf-8") as handle:
         json.dump(_manifest_json_safe(manifest), handle, indent=2, sort_keys=True)
 

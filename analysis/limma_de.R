@@ -2,15 +2,15 @@
 # Do not run standalone.
 
 run_limma_de <- function(expr_df, groups, contrast = "NEPC-ARPC", weights = NULL, block = NULL,
-                         covariates = NULL, treat_lfc = NULL) {
+                         covariates = NULL, treat_lfc = NULL, repeated_patient = NULL) {
     library(limma)
 
     expr_matrix <- as.matrix(expr_df)
     weights_matrix <- NULL
     if (!is.null(weights)) {
         weights_matrix <- as.matrix(weights)
-        if (!all(dim(weights_matrix) == dim(expr_matrix))) {
-            stop("weights matrix dimensions must match expression matrix")
+        if (!identical(dimnames(weights_matrix), dimnames(expr_matrix))) {
+            stop("weights must match expression genes and samples in order")
         }
     }
     if (length(groups) != ncol(expr_matrix)) {
@@ -27,11 +27,7 @@ run_limma_de <- function(expr_df, groups, contrast = "NEPC-ARPC", weights = NULL
     group_factor <- factor(groups, levels = rev(levels_of_contrast))
     effect <- "effect"
 
-    # Observation-level Proteus precision weights already encode uncertainty
-    # differences that track purity / TFx, so the unadjusted fits carry no TFx
-    # covariate. `covariates` (samples x numeric columns) enter the paired
-    # fits: with patient blocks a covariate acts through its within-patient
-    # difference, and the effect is the change at no difference.
+    # Only the within-patient visit comparison uses patient fixed effects.
     if (is.null(block)) {
         design <- model.matrix(~ group_factor)
     } else {
@@ -46,7 +42,7 @@ run_limma_de <- function(expr_df, groups, contrast = "NEPC-ARPC", weights = NULL
     covariate_names <- character(0)
     if (!is.null(covariates)) {
         covariate_matrix <- as.matrix(covariates)
-        if (nrow(covariate_matrix) != ncol(expr_matrix) || !is.numeric(covariate_matrix) || any(!is.finite(covariate_matrix))) {
+        if (!identical(rownames(covariate_matrix), colnames(expr_matrix)) || !is.numeric(covariate_matrix) || any(!is.finite(covariate_matrix))) {
             stop("covariates need one finite numeric row per expression column")
         }
         covariate_names <- colnames(covariate_matrix)
@@ -56,7 +52,18 @@ run_limma_de <- function(expr_df, groups, contrast = "NEPC-ARPC", weights = NULL
         stop("design is not full rank")
     }
 
-    fit <- limma::lmFit(expr_matrix, design, weights = weights_matrix)
+    if (is.null(repeated_patient)) {
+        fit <- limma::lmFit(expr_matrix, design, weights = weights_matrix)
+    } else {
+        if (!is.null(block) || is.null(weights_matrix) || length(repeated_patient) != ncol(expr_matrix)) {
+            stop("Repeated measures require one patient per sample, precision weights and no patient fixed effects")
+        }
+        consensus <- limma::duplicateCorrelation(expr_matrix, design, block = repeated_patient,
+                                                 weights = weights_matrix)$consensus.correlation
+        if (!is.finite(consensus)) stop("Nonfinite within-patient consensus correlation")
+        fit <- limma::lmFit(expr_matrix, design, weights = weights_matrix,
+                            block = repeated_patient, correlation = consensus)
+    }
     # limma-trend with robust empirical Bayes; the weighted lmFit front-end is kept and voom() is not invoked.
     if (is.null(treat_lfc)) {
         tested <- limma::eBayes(fit, trend = TRUE, robust = TRUE)
@@ -76,6 +83,7 @@ run_limma_de <- function(expr_df, groups, contrast = "NEPC-ARPC", weights = NULL
     # Residual degrees of freedom show which design was fitted: samples minus design columns.
     results$df_residual <- as.numeric(fit$df.residual)
     results$design_rank <- qr(design)$rank
+    if (!is.null(repeated_patient)) results$consensus_correlation <- consensus
     if (length(covariate_names) > 0) {
         covariate_fit <- limma::eBayes(fit, trend = TRUE, robust = TRUE)
         for (name in covariate_names) {

@@ -2165,51 +2165,22 @@ def compute_cox_multivariate(
     time: pd.Series,
     event: pd.Series,
     covariates_df: pd.DataFrame,
-    adjust_for: pd.Series,
-    adjust_name: str = "TFx",
+    adjust_for: pd.DataFrame,
 ) -> pd.DataFrame:
     """Fit multivariate Cox PH for each column in *covariates_df*.
 
-    Each model includes the target covariate plus a shared adjustment term.
-    For the Pluvicto survival workflow that adjustment term is TFx, which the
-    user explicitly requested to preserve outside the limma path.
-
-    Parameters
-    ----------
-    time : pd.Series
-        Survival time.
-    event : pd.Series
-        Event indicator (1 = event, 0 = censored).
-    covariates_df : pd.DataFrame
-        One column per covariate, rows aligned with *time* / *event*.
-    adjust_for : pd.Series
-        Confounding covariate included in every fit.
-    adjust_name : str
-        Column name for the adjustment variable.
-
-    Returns
-    -------
-    pd.DataFrame
-        Rows = covariates, columns include ``HR``, ``HR_lo``, ``HR_hi``, ``p``,
-        ``n``, ``n_events``, and proportional-hazards diagnostics: ``ph_p`` and
-        ``ph_adjust_p`` for the two terms, ``ph_global_p`` for the joint
-        Grambsch-Therneau test of the model, and ``ph_min_p``, the smaller of
-        the two term tests (a screening aid, not a global test). ``q_value``
-        is Benjamini-Hochberg across all rows of *covariates_df*.
+    Align endpoints and named adjustments by patient. Report per-SD score
+    effects, BH q across scores, rank-time PH tests for every term and the
+    joint test (not the minimum term P value).
     """
     from lifelines import CoxPHFitter
-    from lifelines.statistics import proportional_hazard_test
-
+    base = pd.concat([time.rename("T"), event.rename("E"), adjust_for], axis=1, verify_integrity=True)
+    if not base.index.is_unique or not covariates_df.index.is_unique or not adjust_for.shape[1]:
+        raise ValueError("Adjusted Cox models require unique patients and named adjustment columns")
     results = []
     for col in covariates_df.columns:
-        if col == adjust_name:
-            continue
-        cph_df = pd.DataFrame({
-            "T": time.values,
-            "E": event.values,
-            col: covariates_df[col].values,
-            adjust_name: adjust_for.values,
-        }).dropna()
+        terms = [col, *adjust_for.columns]
+        cph_df = base.join(covariates_df[[col]]).dropna()
         if cph_df.shape[0] < 10 or cph_df["E"].sum() < 3:
             results.append({
                 "variable": col,
@@ -2220,36 +2191,21 @@ def compute_cox_multivariate(
                 "n": int(cph_df.shape[0]),
                 "n_events": int(cph_df["E"].sum()),
                 "ph_p": np.nan,
-                "ph_adjust_p": np.nan,
+                **{f"ph_{name}_p": np.nan for name in adjust_for},
                 "ph_global_p": np.nan,
                 "ph_min_p": np.nan,
             })
             continue
 
-        # Standardize both terms so hazard ratios remain comparable across
-        # biomarkers while keeping the TFx-adjusted survival path numerically
-        # stable when one term has a narrow range.
-        for covariate_name in (col, adjust_name):
-            std = cph_df[covariate_name].std()
-            if std < 1e-12:
-                cph_df[covariate_name] = 0.0
-            else:
-                cph_df[covariate_name] = cph_df[covariate_name] / std
+        scale = cph_df[terms].std()
+        if not (np.isfinite(scale) & (scale >= 1e-12)).all():
+            raise ValueError(f"Cannot standardize Cox terms for {col}: {scale.to_dict()}")
+        cph_df[terms] = cph_df[terms] / scale
 
         cph = CoxPHFitter()
         cph.fit(cph_df, duration_col="T", event_col="E")
         summary = cph.summary
-        ph_test = proportional_hazard_test(cph, cph_df, time_transform="rank")
-        ph_summary = ph_test.summary
-        ph_p = float(ph_summary.loc[col, "p"]) if col in ph_summary.index else np.nan
-        ph_adjust_p = (
-            float(ph_summary.loc[adjust_name, "p"])
-            if adjust_name in ph_summary.index else np.nan
-        )
-        ph_min_p = float(pd.to_numeric(ph_summary["p"], errors="coerce").min())
-        # A covariate without spread is fitted as a constant; the joint test then has no defined variance.
-        constant_term = bool((cph_df[[col, adjust_name]].std() == 0).any())
-        ph_global_p = np.nan if constant_term else proportional_hazards_tests(cph, cph_df)["global"]
+        ph = proportional_hazards_tests(cph, cph_df)
         results.append({
             "variable": col,
             "HR": float(summary.loc[col, "exp(coef)"]),
@@ -2258,10 +2214,11 @@ def compute_cox_multivariate(
             "p": float(summary.loc[col, "p"]),
             "n": int(cph_df.shape[0]),
             "n_events": int(cph_df["E"].sum()),
-            "ph_p": ph_p,
-            "ph_adjust_p": ph_adjust_p,
-            "ph_global_p": ph_global_p,
-            "ph_min_p": ph_min_p,
+            "ph_p": ph[col],
+            **{f"ph_{name}_p": ph[name] for name in adjust_for},
+            "ph_global_p": ph["global"],
+            "ph_min_p": min(ph[name] for name in terms),
+            "adjusted_for": " + ".join(adjust_for.columns),
         })
     result_df = pd.DataFrame(results)
     if not result_df.empty:

@@ -1759,7 +1759,6 @@ def run_validation_patient(args: argparse.Namespace) -> None:
 def _run_patient_validation(args: argparse.Namespace) -> None:
     """Validation of the TDS main model on the held-out cohorts and on held-out folds of the CV cohorts."""
     out_dir = section_results_dir("Validation_Patient")
-    write_run_manifest("Validation_Patient", out_dir, args)
     cohort_data: List[Dict[str, Any]] = []
 
     cv_bundle = load_main_tds_cv_full(args.minimum_tfx)
@@ -1820,3 +1819,4 @@ def _run_patient_validation(args: argparse.Namespace) -> None:
             cohort_order=[*VALIDATION_PATIENT_HOLDOUT_COHORTS, "CUP", *VALIDATION_PATIENT_CV_COHORTS],
             run_pam50_crosscohort=True,
         )
+    write_run_manifest("Validation_Patient", out_dir, args)

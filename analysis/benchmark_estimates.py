@@ -28,7 +28,7 @@ from analysis.common import RunSettings, call_gene_sets, split_statistic, warn_m
 from analysis.differential_expression import GSEA_HALLMARK_GMT
 from analysis.comparators import (
     BASELINES, CUT_COLUMNS, DEVELOPMENT_PREDICTIONS, METHODS, Benchmark, activity_cut, common_finite, coverage_table, load_benchmark, method_paths, method_registry_table,
-    tds_fold_prediction_path, training_expression_baseline,
+    activity_population, development_fold_paths, tds_fold_prediction_path, training_expression_baseline,
 )
 from analysis.pipeline_config import BENCHMARK_COMPLETE_MODELS, benchmark_model_views
 
@@ -179,25 +179,33 @@ def score_cell(
         blocks[set_name] = {
             "finite": shared[rows], "labels": truth_active[rows], "scores": {method: scores[method][rows] for method in present},
         }
-        # Each method is called at its activity cut; the gated Proteus calls are those calls with |AOR| within the bound withheld.
+    def score_calls(set_name: str, rows: np.ndarray, view: str, models: Sequence[str],
+                    call_numerators: Dict[str, np.ndarray], call_denominators: Dict[str, np.ndarray]) -> None:
+        observed = cell.truth[rows]
+        if evaluation_cuts:
+            values, finite = activity_population(observed, {
+                name: cell.scores[name][rows] for name in models if name in cell.scores
+            }, view)
+        else:
+            values, finite = {name: scores[name][rows] for name in present}, shared[rows]
+        labels = observed >= est.ACTIVITY_THRESHOLD
         call_sources: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         call_cuts: Dict[str, Dict[str, object]] = {}
-        for method in present:
+        for method, prediction in values.items():
             if method not in DEVELOPMENT_PREDICTIONS and not evaluation_cuts:
                 continue
-            cut = activity_cut(method, truth_active[rows][shared[rows]], scores[method][rows][shared[rows]], str(context.get("cohort", "")), set_name, settings.cache_dir)
+            cut = activity_cut(method, labels[finite], prediction[finite], str(context.get("cohort", "")), set_name, settings.cache_dir)
             if cut is None:
                 continue
             call_cuts[method] = cut
-            call_sources[method] = (*est.threshold_calls(scores[method][rows], float(cut["threshold"])), shared[rows])
+            call_sources[method] = (*est.threshold_calls(prediction, float(cut["threshold"])), finite)
             if method == reference and gated_retained is not None:
                 active, inactive, _ = call_sources[method]
-                call_sources[_GATED] = (active & gated_retained[rows], inactive & gated_retained[rows], shared[rows] & np.isfinite(aor[rows]))
+                call_sources[_GATED] = (active & gated_retained[rows], inactive & gated_retained[rows], finite & np.isfinite(aor[rows]))
                 call_cuts[_GATED] = cut
         for label, (active, inactive, evaluable) in call_sources.items():
-            labels = truth_active[rows]
             cut_fields = {name: call_cuts[label][name] for name in CUT_COLUMNS if name not in ("method", "cohort", "gene_set")}
-            call_rows.append({**context, "gene_set": set_name, "method": label, **cut_fields, **est.call_metrics(labels, active, inactive, evaluable)})
+            call_rows.append({**context, "gene_set": set_name, "method": label, "view": view, **cut_fields, **est.call_metrics(labels, active, inactive, evaluable)})
             counts = {
                 "tp": active & labels & evaluable, "fp": active & ~labels & evaluable,
                 "tn": inactive & ~labels & evaluable, "fn": inactive & labels & evaluable, "evaluable": evaluable,
@@ -209,8 +217,20 @@ def score_cell(
                 ("sensitivity", unit["tp"], unit["tp"] + unit["fn"]), ("specificity", unit["tn"], unit["tn"] + unit["fp"]),
                 ("retained_fraction", retained, unit["evaluable"]), ("abstention_rate", unit["evaluable"] - retained, unit["evaluable"]),
             ):
-                numerators[f"{rate}:{set_name}|{label}"] = numerator
-                denominators[f"{rate}:{set_name}|{label}"] = denominator
+                call_numerators[f"{rate}:{set_name}|{label}"] = numerator
+                call_denominators[f"{rate}:{set_name}|{label}"] = denominator
+
+    call_estimates = []
+    views = benchmark_model_views() if evaluation_cuts else {"": present}
+    for view, models in views.items():
+        call_numerators, call_denominators = {}, {}
+        for set_name, genes in gene_sets.items():
+            score_calls(set_name, cell.gene_rows(genes), view, models, call_numerators, call_denominators)
+        if call_numerators:
+            ratios = est.bootstrap_unit_ratios(call_numerators, call_denominators, design, settings.n_draws, settings.seed)
+            if evaluation_cuts:
+                ratios["view"] = view
+            call_estimates.append(ratios)
 
     # Genes that cannot reach the minimum number of pairs are dropped once, before the draws.
     gvw_rows = np.flatnonzero(shared.sum(axis=1) >= est.MIN_CORRELATION_N)
@@ -253,6 +273,7 @@ def score_cell(
     summaries = [
         est.bootstrap_unit_means(unit_values, design, settings.n_draws, settings.seed),
         est.paired_cluster_bootstrap(joint_statistics, design, settings.n_draws, settings.seed, settings.n_workers),
+        *call_estimates,
     ]
     if numerators:
         summaries.append(est.bootstrap_unit_ratios(numerators, denominators, design, settings.n_draws, settings.seed))
@@ -261,6 +282,11 @@ def score_cell(
     estimates["replicate"] = "mean over donor replicates" if len(replicates) > 1 else "single"
     estimates["n_samples"] = cell.truth.shape[1]
     estimates["n_pairs"] = int(shared.sum())
+    if evaluation_cuts and call_rows:
+        counts = pd.DataFrame(call_rows).set_index(["view", "gene_set", "method"])["n_evaluable"]
+        is_call = estimates["view"].notna()
+        keys = pd.MultiIndex.from_frame(estimates.loc[is_call, ["view", "gene_set", "method"]])
+        estimates.loc[is_call, "n_pairs"] = counts.loc[keys].to_numpy()
     class_counts = {
         set_name: (int((block["labels"] & block["finite"]).sum()), int((~block["labels"] & block["finite"]).sum()))  # type: ignore[operator]
         for set_name, block in blocks.items()
@@ -317,7 +343,10 @@ def _method_paths(methods: Iterable[str], datasets: Iterable[str]) -> List[Path]
 def benchmark_inputs(group: str) -> List[Path]:
     """Prediction files a benchmark group reads, present or pending."""
     return {
-        "Patient_Estimates": _method_paths(COMPARED_METHODS, PATIENT_BENCHMARK_COHORTS),
+        "Patient_Estimates": [
+            *_method_paths(ALL_METHODS, PATIENT_BENCHMARK_COHORTS),
+            *(path for method in DEVELOPMENT_PREDICTIONS for path in development_fold_paths(method)),
+        ],
         "Synthetic_Estimates": _method_paths(COMPARED_METHODS, ["PHS"]),
         "Patient_DepthTFx": _method_paths(ALL_METHODS, ["PHA"]),
         "Patient_PanelSize": [GSEA_HALLMARK_GMT, *_method_paths([REFERENCE], ["PHA"]), *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS]],
@@ -380,6 +409,7 @@ def _plot_cohort_estimates(
 
 def _original_depth_cohorts(
     cohorts: Sequence[str], methods: Sequence[str], settings: RunSettings, with_proteus_fields: bool = False,
+    *, minimum_tfx: Optional[float] = None,
 ) -> Tuple[Dict[str, Benchmark], List[str]]:
     """Original-depth benchmark of each cohort after its own tumor-fraction rule, and notes on what is pending."""
     loaded: Dict[str, Benchmark] = {}
@@ -390,7 +420,11 @@ def _original_depth_cohorts(
         except FileNotFoundError as error:
             notes.append(f"{cohort}: pending ({error})")
             continue
-        loaded[cohort] = _eligible(benchmark, cohort if cohort in ELIGIBILITY else "original")[0]
+        if minimum_tfx is not None:
+            keep = benchmark.samples["parental_tfx"].ge(minimum_tfx) | (minimum_tfx == 0)
+            loaded[cohort] = benchmark.subset(keep.to_numpy())
+        else:
+            loaded[cohort] = _eligible(benchmark, cohort if cohort in ELIGIBILITY else "original")[0]
         notes += [f"{cohort}: {method} {reason}" for method, reason in benchmark.unavailable.items()]
     return loaded, notes
 
@@ -406,7 +440,9 @@ def run_patient_estimates(settings: RunSettings) -> List[str]:
     out_dir = settings.section_dir("Benchmarking_Patient/COMPLETE")
     gene_sets = call_gene_sets()
     methods = [*COMPARED_METHODS, *BASELINES]
-    cohorts, notes = _original_depth_cohorts(PATIENT_BENCHMARK_COHORTS, COMPARED_METHODS, settings, with_proteus_fields=True)
+    cohorts, notes = _original_depth_cohorts(
+        PATIENT_BENCHMARK_COHORTS, ALL_METHODS, settings, with_proteus_fields=True, minimum_tfx=settings.minimum_tfx,
+    )
     estimates, calls = [], []
     for cohort, cell in cohorts.items():
         add_baselines(cell)
@@ -416,12 +452,12 @@ def run_patient_estimates(settings: RunSettings) -> List[str]:
         calls.append(cell_calls)
     if not estimates:
         return notes
-    # One row per cut that was applied: the development cuts once, the evaluation-derived ones per cohort and gene set.
+    # Development cuts are fixed across views; evaluation cuts depend on the view's finite pairs.
     used = pd.concat(calls, ignore_index=True)
     used = used.loc[~used["method"].eq(_GATED)]
     development = ~used["evaluation_labels_used"].astype(bool)
-    used.loc[development, ["cohort", "gene_set"]] = "all"
-    write_table(used[CUT_COLUMNS].drop_duplicates().sort_values(["evaluation_labels_used", "method", "cohort", "gene_set"]), out_dir / "activity_cuts.tsv")
+    used.loc[development, ["view", "cohort", "gene_set"]] = "all"
+    write_table(used[["view", *CUT_COLUMNS]].drop_duplicates().sort_values(["evaluation_labels_used", "method", "cohort", "gene_set", "view"]), out_dir / "activity_cuts.tsv")
     table = pd.concat(estimates, ignore_index=True)
     write_table(table, out_dir / "estimates.tsv")
     shown = list(PATIENT_BENCHMARK_COHORTS)
