@@ -175,7 +175,9 @@ Every score is oriented so that higher means more expressed.
 - **XGBoost** is retrained on the TDS split with Proteus's row emphasis and
   tuned on Proteus's objective; see [XGBoost/README.md](XGBoost/README.md). Its
   held-out-fold predictions are read from
-  `results_training/tuning_runs/xgboost_{scalars,full}/`.
+  `results_training/tuning_runs/xgboost_{scalars,full}/`. The audit expects
+  170 tumor-labelled samples (90 independent units plus 80 PHT mixtures),
+  not the 180 split entries that include 10 background-only HD-L donors.
 - **cfDNA nearest neighbours** (`knn_baseline.py`) averages, for a query
   sample, the tumor RNA of the 3 nearest biological units of the TDS training
   bank, by root-mean-squared difference of regional scalars standardised on

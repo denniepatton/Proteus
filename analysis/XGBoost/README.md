@@ -4,7 +4,10 @@ A gradient-boosted-tree baseline for the Proteus TDS model, used only for the
 manuscript comparison. It reads the same compiled Zarr stores, the same split
 ([data/TDS_sample-splits.tsv](../../data/TDS_sample-splits.tsv)) and the same
 source definitions ([configs/experiments/tds.yaml](../../configs/experiments/tds.yaml))
-as Proteus, through Proteus's own loaders.
+as Proteus, through Proteus's own loaders. Only finite tumor labels enter
+the fit. `model_config.json` records the number of samples contributing
+rows: 90 independent tumor-labelled units plus 80 PHT mixtures. The 10
+HD-L donors supply background labels only.
 
 Two models are trained. They differ only in their inputs.
 

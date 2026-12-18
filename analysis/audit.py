@@ -9,7 +9,7 @@ from typing import List
 import pandas as pd
 
 from analysis.cohorts import (
-    ELIGIBILITY, PHA_METRICS_PATH, PROJECT_ROOT, TDS_FOLDS, TDS_SPLIT_PATH, WGS_DEPTH_PATH, condition_table, leakage_audit,
+    ELIGIBILITY, PHA_METRICS_PATH, PROJECT_ROOT, TDS_FOLDS, TDS_SPLIT_PATH, WGS_DEPTH_PATH, XGBOOST_CONFIGS, condition_table, leakage_audit,
     load_pha_metrics, load_tds_split, read_comparator_training_counts, read_oof_sample_folds, routing_table,
 )
 from analysis.common import RunSettings, write_table
@@ -28,6 +28,7 @@ def audit_inputs() -> List[Path]:
     return [
         TDS_SPLIT_PATH, PHA_METRICS_PATH, WGS_DEPTH_PATH, MODEL_CONFIG_PATH, method_path("Proteus", "PHS"),
         *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS],
+        *[path for path in XGBOOST_CONFIGS.values() if path.exists()],
     ]
 
 

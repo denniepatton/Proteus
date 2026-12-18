@@ -99,7 +99,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     _fit(rows.features, rows.truth, weight, params, rounds).save_model(out_dir / MODEL_FILE)
     with open(out_dir / MODEL_CONFIG_FILE, 'w') as handle:
         json.dump({'features': args.features, 'feature_names': feature_names(args.features), 'rounds': rounds,
-                   'params': best.params, 'n_samples': len(samples)}, handle, indent=2)
+                   'params': best.params, 'n_samples': int(np.unique(rows.sample_index).size)}, handle, indent=2)
     print(f'Saved {out_dir / MODEL_FILE}')
 
 

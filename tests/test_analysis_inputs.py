@@ -47,6 +47,12 @@ def test_tds_split_units():
     assert len(cohorts.reserved_crpc_ra_patients()) == 14
 
 
+@pytest.mark.parametrize("count, status", [(170, "pass"), (169, "FAIL"), (180, "FAIL")])
+def test_xgboost_audit_counts_tumor_samples_including_mixtures_but_not_healthy_donors(count, status):
+    audit = cohorts.leakage_audit(comparator_training_counts={"xgboost_scalars": count})
+    assert audit.loc[audit["check"].str.startswith("xgboost_scalars"), "status"].item() == status
+
+
 def test_admixture_grid_is_complete_except_one_infeasible_arm(pha_conditions):
     assert len(pha_conditions) == 744 and pha_conditions["protocol"].eq("PHA").all()
     assert pha_conditions.groupby("cohort")["unit"].nunique().to_dict() == {"BLCA-RA": 8, "CRPC-WCDT": 13}

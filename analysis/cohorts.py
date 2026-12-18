@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 __all__ = [
-    "PROJECT_ROOT", "TDS_SPLIT_PATH", "TDS_CV_DIR", "TDS_FOLDS", "XGBOOST_TRAINING_ROOT", "PHA_METRICS_PATH",
+    "PROJECT_ROOT", "TDS_SPLIT_PATH", "TDS_CV_DIR", "TDS_FOLDS", "XGBOOST_TRAINING_ROOT", "XGBOOST_CONFIGS", "PHA_METRICS_PATH",
     "CRPC_RA_PLUVICTO_KEY_PATH", "WGS_DEPTH_PATH", "load_wgs_depth", "PATIENT_BENCHMARK_COHORTS", "HELD_OUT_PATIENT_COHORTS", "PDX_TRAINING_COHORTS", "PATIENT_TRAINING_COHORTS", "TUMOR_TRAINING_COHORTS", "ELIGIBILITY",
     "Condition", "Eligibility", "parse_condition", "canonical_sample_id", "patient_unit",
     "phs_parent", "load_tds_split", "training_units", "load_pha_metrics", "condition_table",
@@ -34,6 +34,7 @@ TDS_CV_DIR = PROJECT_ROOT / "results_training" / "proteus_tds-model"
 TDS_FOLDS = (1, 2, 3, 4, 5)
 # Where the retrained XGBoost comparators keep their study, fold predictions and model.
 XGBOOST_TRAINING_ROOT = PROJECT_ROOT / "results_training" / "tuning_runs"
+XGBOOST_CONFIGS = {name: XGBOOST_TRAINING_ROOT / name / "model_config.json" for name in ("xgboost_scalars", "xgboost_full")}
 PHA_METRICS_PATH = PROJECT_ROOT / "reference" / "PHA_admixture_metrics.tsv"
 CRPC_RA_PLUVICTO_KEY_PATH = PROJECT_ROOT / "reference" / "CRPC-RA-Pluvicto_key.tsv"
 # Sequenced depth of every library, exported from data/CohortSummaries.xlsx (the source of Supplementary Table 1).
@@ -366,10 +367,13 @@ def leakage_audit(
         wrong = [str(sample) for sample, fold in observed.items() if sample not in expected.index or int(expected[sample]) != int(fold)]
         absent = [sample for sample in expected.index if sample not in observed.index]
         rows.append(_audit_row("validation predictions come from the fold that held the sample out", list(expected.index), wrong + absent))
+    # XGBoost fits tumor-labelled rows: PHT repeats a parent's label, while HD-L supplies only background.
+    expected_count = len(units) + len(mixtures)
     for comparator, count in (comparator_training_counts or {}).items():
         rows.append(_audit_row(
-            f"{comparator} was trained on the TDS split", [comparator], [] if count == len(split) else [f"{comparator}: {count} != {len(split)}"],
-            note=f"{count} training samples recorded; the split lists {len(split)} ({len(units)} independent units)",
+            f"{comparator} training count matches tumor-labelled TDS samples", [comparator],
+            [] if count == expected_count else [f"{comparator}: {count} != {expected_count}"],
+            note=f"{count} samples recorded; expected {len(units)} independent tumor units + {len(mixtures)} PHT mixtures",
         ))
     return pd.DataFrame(rows)
 
@@ -389,8 +393,7 @@ def read_oof_sample_folds(cv_dir: Path = TDS_CV_DIR) -> pd.Series:
 def read_comparator_training_counts() -> Dict[str, int]:
     """Training-sample counts recorded by the retrained XGBoost comparators that exist on disk."""
     counts: Dict[str, int] = {}
-    for name in ("xgboost_scalars", "xgboost_full"):
-        config_path = XGBOOST_TRAINING_ROOT / name / "model_config.json"
+    for name, config_path in XGBOOST_CONFIGS.items():
         if config_path.exists():
             counts[name] = int(json.loads(config_path.read_text())["n_samples"])
     return counts
