@@ -368,6 +368,15 @@ def _primary_analysis_fingerprint(section: str, args: argparse.Namespace) -> str
         discovery = section == "Discovery_Patient"
         cohorts = ["CRPC-Pluvicto", "CRPC-UW" if discovery else "CRPC-RA"]
         paths = [PROJECT_ROOT / "results_holdout" / "BioDVN" / cohort / "predictions_tumor.tsv" for cohort in cohorts]
+        paths.extend(PROJECT_ROOT / path for path in TDS_CV_FOLD_TUMOR_PREDICTION_PATHS.values())
+        paths.extend(PROJECT_ROOT / path for path in (
+            "data/TDS_sample-splits.tsv", "labels/CRPC-RA_Log2CPMplus1.tsv", "analysis/crpc_ra.py",
+        ))
+        if discovery:
+            paths.extend(PROJECT_ROOT / path for path in (
+                "results_holdout/BioDVN/CRPC-RA/predictions_tumor.tsv", "labels/CRPC-RA_TFX_Subtype.tsv",
+                "reference/CRPC-RA-Pluvicto_key.tsv",
+            ))
         paths.extend(PROJECT_ROOT / "labels" / f"{label}_TFX_Subtype.tsv" for label in ("Pluvicto-Combined", cohorts[1]))
         paths.extend(PROJECT_ROOT / "reference" / name for name in (
             "WGS_depth.tsv", "h.all.v2026.1.Hs.symbols.gmt", "gsva_genesets_shortlist.gmt",
@@ -375,7 +384,7 @@ def _primary_analysis_fingerprint(section: str, args: argparse.Namespace) -> str
         ))
         paths.extend(PROJECT_ROOT / "analysis" / name for name in (
             "limma_de.R", "differential_expression.py", "plot_utils.py",
-            "discovery.py" if discovery else "crpc_ra.py", "pluvicto.py" if discovery else "paired_visits.py",
+            "discovery.py" if discovery else "validation.py", "pluvicto.py" if discovery else "paired_visits.py",
         ))
         root = _section_output_path(section) / cohorts[1]
         if not discovery:

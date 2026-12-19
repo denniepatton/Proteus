@@ -107,6 +107,26 @@ def test_cup_populations_come_from_the_keys(tmp_path):
 
 
 @pytest.mark.predictions
+def test_reserved_crpc_ra_predictions_extend_validation_without_replacing_oof():
+    from analysis.analysis_utils import load_truth
+    from analysis.crpc_ra import include_reserved_crpc_ra
+
+    _require_predictions(PROJECT_ROOT / "results_holdout/BioDVN/CRPC-RA/predictions_tumor.tsv")
+    truth = load_truth("CRPC-RA")
+    split = cohorts.load_tds_split()
+    development = split.loc[split["Cohort"].eq("CRPC-RA"), "Sample"]
+    sentinel = pd.DataFrame(-1.0, index=["AR"], columns=development)
+    combined, held_out = include_reserved_crpc_ra({"pred_wide": sentinel}, truth.columns, 0.05)
+    means = combined["pred_wide"]
+    assert len(held_out) == 8 and set(held_out) <= set(cohorts.reserved_crpc_ra_patients())
+    assert means.columns.is_unique and len(means.columns) == 42
+    assert means.loc["AR", development].eq(-1).all()
+    assert means.loc["AR", held_out].ge(0).all()
+    with pytest.raises(ValueError, match="Reserved CRPC-RA patients"):
+        include_reserved_crpc_ra(combined, truth.columns, 0.05)
+
+
+@pytest.mark.predictions
 def test_pluvicto_pairs_keep_specimen_specific_values():
     from analysis.crpc_ra import pluvicto_pair_table
 

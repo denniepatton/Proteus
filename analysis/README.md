@@ -59,7 +59,18 @@ The `Audit` group writes these tables and fails if any independence check fails.
 - **Reserved patients.** Every patient who appears in both CRPC-RA and
   CRPC-Pluvicto (`reference/CRPC-RA-Pluvicto_key.tsv`, 14 patients) is absent
   from the TDS split, so their end-stage and cycle 1 samples are both external
-  to the model. Eight of them have both an end-stage and a cycle 1 prediction
+  to the model. At the default TFx minimum, validation combines the 34
+  out-of-fold CRPC-RA patients with eight reserved patients with frozen
+  end-stage predictions and matched RNA. This gives 42 CRPC-RA and 87
+  CrossCohort patients for heatmaps, metrics, shortlist ssGSEA and PAM50.
+  Circles denote out-of-fold predictions and diamonds frozen predictions;
+  color still denotes cohort or phenotype. Each gene, IHC assay and
+  phenotype-specific panel requires its own measured values or labels.
+  Discovery's NE.10 ROC uses the same CRPC-RA prediction sources. Training,
+  calibration, OOF diagnostics and the CV comparison in LeaveCohortOut
+  exclude the reserved patients.
+
+  Eight overlap patients have both an end-stage and a cycle 1 prediction
   and are the pairs (16 cfDNA libraries) of the paired analyses; none is
   excluded for tumor fraction, and end-stage tumor RNA decides only who
   appears in the RNA comparison panels. 23-006, 23-015 and 24-019 have no
@@ -324,7 +335,8 @@ pairs actually used; missing observations are never counted as abstentions.
   tumor fraction and depth and with each pair left out.
 - **Baseline drug targets** (`Discovery_Patient/CRPC-Pluvicto/drug-target_boxes.pdf`):
   horizontal boxes show predictive means in log2(CPM+1) for all 120 C1
-  libraries for FOLH1, KLK3, CD276, TACSTD2, DLL3 and CEACAM5. Filled
+  libraries for FOLH1 (PSMA), KLK3 (PSA), KLK2 (hK2), STEAP1, CD276 (B7-H3),
+  TACSTD2 (TROP2), DLL3, CEACAM5 (CEA) and SEZ6. Filled
   points are retained; hollow points abstain (|AOR| ≤ `--aor_threshold`,
   default 2). Both contribute to the boxes.
 - **Survival** (CRPC-Pluvicto, cycle 1): one Cox model per Hallmark pathway

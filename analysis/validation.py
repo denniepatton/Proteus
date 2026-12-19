@@ -91,6 +91,7 @@ from analysis.common import (
 )
 from analysis.crpc_ra import (
     compute_crpc_ra_shortlist_score_bundle,
+    include_reserved_crpc_ra,
     program_score_scatters,
     run_crpc_ra_pluvicto_vs_untreated_analysis,
     run_crpc_ra_pure_phenotype_heatmap,
@@ -264,7 +265,7 @@ def _run_cv_suite(
     ----------
     goi : dict mapping subtype → gene list for sample scatter highlights.
     subtypes_df : DataFrame(index=sample, columns=[subtype, tfx, status, ...]).
-        If ``status`` column is present, holdout samples get hollow markers.
+        If ``status`` is present, holdout samples get diamond markers.
     heatmap_gene_sets : which gene set names to make double-heatmaps for.
     gene_scatter_sets : gene set names to generate batch gene scatters for.
     var_map : pre-computed gene variance from full study cohort.
@@ -728,7 +729,7 @@ def _run_patient_validation_cv_cohort(
     out_dir: str,
     args: argparse.Namespace,
 ) -> Optional[Dict[str, Any]]:
-    """Run patient-validation analysis for one cohort using OOF CV predictions."""
+    """Use out-of-fold predictions plus frozen predictions for reserved CRPC-RA patients."""
     truth_path = PROJECT_ROOT / "labels" / f"{cohort}_Log2CPMplus1.tsv"
     require_existing_path(truth_path, description=f"Validation_Patient truth for {cohort}")
 
@@ -823,6 +824,14 @@ def _run_patient_validation_cv_cohort(
         "active_confidence_wide": full_active_confidence_wide,
         **full_mdn_tables,
     }
+    model_label = "Proteus CV"
+    if cohort == "CRPC-RA":
+        full_analysis_bundle, held_out = include_reserved_crpc_ra(full_analysis_bundle, truth_wide.columns, args.minimum_tfx)
+        if len(held_out):
+            model_label = "Proteus CV + holdout"
+        subtypes_df = subtypes_df.reindex(full_analysis_bundle["pred_wide"].columns).copy()
+        subtypes_df["status"] = np.where(subtypes_df.index.isin(held_out), "holdout", "validation")
+        cohort_subtypes_df = subtypes_df
     common_samples = truth_wide.columns.intersection(full_analysis_bundle["pred_wide"].columns)
     if len(common_samples) == 0:
         print(f"    [skip] No overlapping truth/pred samples for {cohort}")
@@ -838,7 +847,7 @@ def _run_patient_validation_cv_cohort(
     active_confidence_wide = analysis_bundle.get("active_confidence_wide")
     activity_lower_threshold, activity_upper_threshold = aor_ambiguity_band(
         activity_odds_ratio_available=activity_odds_ratio_wide is not None,
-        report_context=f"Validation_Patient {cohort} CV",
+        report_context=f"Validation_Patient {cohort} {model_label}",
         dim_ambiguous=args.dim_ambiguous,
     )
     active_threshold = (
@@ -863,7 +872,7 @@ def _run_patient_validation_cv_cohort(
     )
 
     summary = cohort_summary_table(
-        truth_c, pred_c, label=f"Proteus CV — {cohort}", n_workers=args.n_workers,
+        truth_c, pred_c, label=f"{model_label} — {cohort}", n_workers=args.n_workers,
     )
     attach_median_point_summary(
         summary,
@@ -874,7 +883,7 @@ def _run_patient_validation_cv_cohort(
     _run_cv_suite(
         pred_c,
         truth_c,
-        f"Proteus CV ({cohort})",
+        f"{model_label} ({cohort})",
         cohort_out,
         ci_lo=ci_lo_c,
         ci_hi=ci_hi_c,
@@ -952,6 +961,7 @@ def _run_patient_validation_cv_cohort(
         args.overwrite,
         cohort_label=cohort,
         truth_wide=truth_c,
+        sample_meta=subtypes_df.assign(cohort=cohort) if cohort == "CRPC-RA" else None,
     )
 
     save_summary_tsv([summary], os.path.join(cohort_out, "summary_metrics.tsv"))
@@ -966,7 +976,7 @@ def _run_patient_validation_cv_cohort(
         "predictive_variance_wide": analysis_bundle.get("predictive_variance_wide"),
         "subtypes_df": subtypes_df,
         "tfx_dict": tfx_dict,
-        "status": "validation",
+        "status": "mixed" if cohort == "CRPC-RA" else "validation",
         **mdn_tables,
     }
 
@@ -1759,6 +1769,8 @@ def run_validation_patient(args: argparse.Namespace) -> None:
 def _run_patient_validation(args: argparse.Namespace) -> None:
     """Validation of the TDS main model on the held-out cohorts and on held-out folds of the CV cohorts."""
     out_dir = section_results_dir("Validation_Patient")
+    # A changed cohort fingerprint invalidates existing CRPC-RA and pooled PDFs as well as tables.
+    refresh = argparse.Namespace(**{**vars(args), "overwrite": True})
     cohort_data: List[Dict[str, Any]] = []
 
     cv_bundle = load_main_tds_cv_full(args.minimum_tfx)
@@ -1791,7 +1803,7 @@ def _run_patient_validation(args: argparse.Namespace) -> None:
 
     if cv_bundle is not None and cv_full is not None and cv_pred is not None and cohort_map_cv is not None:
         for cohort in VALIDATION_PATIENT_CV_COHORTS:
-            print(f"\n  ── Cohort: {cohort} (CV) ──")
+            print(f"\n  ── Cohort: {cohort} ──")
             result = _run_patient_validation_cv_cohort(
                 cohort,
                 cv_pred,
@@ -1800,7 +1812,7 @@ def _run_patient_validation(args: argparse.Namespace) -> None:
                 cv_full,
                 cohort_map_cv,
                 out_dir,
-                args,
+                refresh if cohort == "CRPC-RA" else args,
             )
             if result is not None:
                 cohort_data.append(result)
@@ -1814,7 +1826,7 @@ def _run_patient_validation(args: argparse.Namespace) -> None:
         _run_collected_validation(
             cohort_data,
             out_dir,
-            args,
+            refresh,
             label="CrossCohort",
             cohort_order=[*VALIDATION_PATIENT_HOLDOUT_COHORTS, "CUP", *VALIDATION_PATIENT_CV_COHORTS],
             run_pam50_crosscohort=True,

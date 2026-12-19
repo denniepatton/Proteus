@@ -33,6 +33,8 @@ from analysis.plot_utils import seeded_strip_jitter
 
 __all__ = ['run_crpc_ra_metastasis_composition_analysis']
 
+_PATIENT_MARKERS = {"validation": "o", "holdout": "D"}
+
 
 def _crpc_ra_safe_token(value: Any) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", str(value).strip()).strip("_").lower()
@@ -716,7 +718,7 @@ def _plot_crpc_ra_metric_scatter(
     fig, axes = plt.subplots(1, len(y_specs), figsize=(6 * len(y_specs), 5.5), squeeze=False)
     axes_flat = axes.ravel()
     for axis, (y_col, y_label) in zip(axes_flat, y_specs):
-        local_df = plot_df[["patient_id", "composition_class", x_col, y_col]].copy()
+        local_df = plot_df[["patient_id", "composition_class", "status", x_col, y_col]].copy()
         local_df[y_col] = pd.to_numeric(local_df[y_col], errors="coerce")
         local_df = local_df.dropna(subset=[x_col, y_col])
         if local_df.empty:
@@ -727,6 +729,7 @@ def _plot_crpc_ra_metric_scatter(
             x=x_col,
             y=y_col,
             hue="composition_class",
+            style="status", markers=_PATIENT_MARKERS,
             hue_order=[label for label in CRPC_RA_COMPOSITION_ORDER if label in set(local_df["composition_class"])],
             palette=palette,
             ax=axis,
@@ -771,6 +774,15 @@ def _plot_crpc_ra_metric_scatter(
     plt.close(fig)
 
 
+def _composition_points(axis: Any, table: pd.DataFrame, category: str, metric: str, order: Sequence[str]) -> None:
+    import seaborn as sns
+
+    with seeded_strip_jitter():
+        for status, group in table.groupby("status"):
+            sns.stripplot(data=group, x=category, y=metric, order=order, ax=axis, color="#2E5EAA",
+                          marker=_PATIENT_MARKERS[status], size=6, jitter=0.18, alpha=0.75)
+
+
 def _plot_crpc_ra_boxstrip(
     summary_df: pd.DataFrame,
     *,
@@ -791,15 +803,14 @@ def _plot_crpc_ra_boxstrip(
 
     fig, axes = plt.subplots(1, len(y_specs), figsize=(5.5 * len(y_specs), 5.5), squeeze=False)
     for axis, (y_col, y_label) in zip(axes.ravel(), y_specs):
-        local_df = plot_df[[category_col, y_col]].copy()
+        local_df = plot_df[[category_col, y_col, "status"]].copy()
         local_df[y_col] = pd.to_numeric(local_df[y_col], errors="coerce")
         local_df = local_df.dropna()
         if local_df.empty:
             axis.axis("off")
             continue
         sns.boxplot(data=local_df, x=category_col, y=y_col, order=order, ax=axis, color="#D8D8D8", fliersize=0)
-        with seeded_strip_jitter():
-            sns.stripplot(data=local_df, x=category_col, y=y_col, order=order, ax=axis, color="#2E5EAA", size=6, jitter=0.18, alpha=0.75)
+        _composition_points(axis, local_df, category_col, y_col, order)
         axis.set_xlabel("")
         axis.set_ylabel(y_label)
         axis.tick_params(axis="x", rotation=45)
@@ -900,7 +911,8 @@ def _plot_crpc_ra_pathway_truth_scatter(pathway_df: pd.DataFrame, name: str) -> 
         if local_df.empty:
             axis.axis("off")
             continue
-        sns.scatterplot(data=local_df, x="truth_score_zscore", y="pred_score_zscore", hue="composition_class", palette=palette, ax=axis, s=70, edgecolor="black", linewidth=0.5)
+        sns.scatterplot(data=local_df, x="truth_score_zscore", y="pred_score_zscore", hue="composition_class",
+                        style="status", markers=_PATIENT_MARKERS, palette=palette, ax=axis, s=70, edgecolor="black", linewidth=0.5)
         for row in local_df.itertuples(index=False):
             axis.text(row.truth_score_zscore, row.pred_score_zscore, row.patient_id, fontsize=6, alpha=0.75)
         lo = float(min(local_df["truth_score_zscore"].min(), local_df["pred_score_zscore"].min()))
@@ -958,7 +970,8 @@ def _plot_crpc_ra_pathway_scatter(
         if local_df.empty:
             axis.axis("off")
             continue
-        sns.scatterplot(data=local_df, x=x_col, y="abs_residual", hue="composition_class", palette=palette, ax=axis, s=70, edgecolor="black", linewidth=0.5)
+        sns.scatterplot(data=local_df, x=x_col, y="abs_residual", hue="composition_class",
+                        style="status", markers=_PATIENT_MARKERS, palette=palette, ax=axis, s=70, edgecolor="black", linewidth=0.5)
         for row in local_df.itertuples(index=False):
             axis.text(getattr(row, x_col), row.abs_residual, row.patient_id, fontsize=6, alpha=0.75)
         axis.set_title(pathway_label)
@@ -996,15 +1009,14 @@ def _plot_crpc_ra_pathway_boxstrip(pathway_df: pd.DataFrame, name: str) -> None:
         pathway_local = pathway_df[pathway_df["pathway_display"] == pathway_label]
         for row_idx, metric_col in enumerate(("abs_residual", "signed_residual")):
             axis = axes[row_idx, col_idx]
-            local_df = pathway_local[["composition_class", metric_col]].copy()
+            local_df = pathway_local[["composition_class", metric_col, "status"]].copy()
             local_df[metric_col] = pd.to_numeric(local_df[metric_col], errors="coerce")
             local_df = local_df.dropna()
             if local_df.empty:
                 axis.axis("off")
                 continue
             sns.boxplot(data=local_df, x="composition_class", y=metric_col, order=order, ax=axis, color="#D8D8D8", fliersize=0)
-            with seeded_strip_jitter():
-                sns.stripplot(data=local_df, x="composition_class", y=metric_col, order=order, ax=axis, color="#2E5EAA", size=6, jitter=0.18, alpha=0.75)
+            _composition_points(axis, local_df, "composition_class", metric_col, order)
             axis.set_title(f"{pathway_label} — {'Absolute' if metric_col == 'abs_residual' else 'Signed'} residual")
             axis.set_xlabel("")
             axis.set_ylabel("Residual")
@@ -1021,7 +1033,7 @@ def run_crpc_ra_metastasis_composition_analysis(
     pred_wide: pd.DataFrame,
     cohort_out: str,
     *,
-    subtypes_df: Optional[pd.DataFrame],
+    subtypes_df: pd.DataFrame,
     overwrite: bool,
 ) -> None:
     analysis_out = ensure_dir(os.path.join(cohort_out, CRPC_RA_METS_ANALYSIS_DIRNAME))
@@ -1129,11 +1141,11 @@ def run_crpc_ra_metastasis_composition_analysis(
         if patient_id in sampling_meta.index:
             patient_row.update(sampling_meta.loc[patient_id].to_dict())
         patient_row["n_mets_expr"] = int(patient_met_expr.shape[1])
-        if subtypes_df is not None and sample_name in subtypes_df.index:
-            if "tfx" in subtypes_df.columns:
-                patient_row["tfx"] = float(pd.to_numeric(pd.Series([subtypes_df.loc[sample_name, "tfx"]]), errors="coerce").iloc[0])
-            if "subtype" in subtypes_df.columns:
-                patient_row["subtype"] = str(subtypes_df.loc[sample_name, "subtype"])
+        patient_row["status"] = subtypes_df.at[sample_name, "status"]
+        if "tfx" in subtypes_df.columns:
+            patient_row["tfx"] = float(pd.to_numeric(pd.Series([subtypes_df.loc[sample_name, "tfx"]]), errors="coerce").iloc[0])
+        if "subtype" in subtypes_df.columns:
+            patient_row["subtype"] = str(subtypes_df.loc[sample_name, "subtype"])
 
         patient_row.update(_summarize_crpc_ra_gene_table(gene_df, gene_weights))
         for set_name, genes in shortlist_gene_sets.items():
@@ -1170,6 +1182,7 @@ def run_crpc_ra_metastasis_composition_analysis(
                         "sample": sample_name,
                         "pathway": pathway_name,
                         "pathway_display": display_name,
+                        "status": patient_row["status"],
                         "pred_score": float(pred_score),
                         "truth_score": float(truth_score),
                         "signed_residual": float(pred_score - truth_score),

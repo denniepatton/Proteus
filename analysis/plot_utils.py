@@ -2412,8 +2412,11 @@ def _draw_boxes(ax: plt.Axes, data: Sequence[np.ndarray], positions: Sequence[fl
 
 def drug_target_boxes(predictions: pd.DataFrame, aor: pd.DataFrame, name: str) -> None:
     """Baseline distributions include every prediction; abstention changes only marker fill."""
-    colors = [color for color in ("#265E96", "#651B6B", "#F97C00") for _ in range(2)]
-    aliases = {"FOLH1": " (PSMA)", "KLK3": " (PSA)", "CD276": " (B7–H3)", "TACSTD2": " (TROP2)"}
+    colors = [color for color in ("#265E96", "#651B6B", "#F97C00") for _ in range(3)]
+    aliases = {
+        "FOLH1": " (PSMA)", "KLK3": " (PSA)", "KLK2": " (hK2)",
+        "CD276": " (B7-H3)", "TACSTD2": " (TROP2)", "CEACAM5": " (CEA)",
+    }
     values = predictions.to_numpy(dtype=float)
     odds = aor.loc[predictions.index, predictions.columns].to_numpy(dtype=float)
     if not np.isfinite(values).all() or not np.isfinite(odds).all():
@@ -2423,14 +2426,14 @@ def drug_target_boxes(predictions: pd.DataFrame, aor: pd.DataFrame, name: str) -
     positions = range(len(values))
     rng = np.random.default_rng(42)
     _ensure_dir(name)
-    fig, ax = plt.subplots(figsize=(5.2, 1.55))
+    fig, ax = plt.subplots(figsize=(5.2, 2.4))
     _draw_boxes(ax, list(values), positions, colors, horizontal=True)
     for pos, color in enumerate(colors):
         jitter = rng.uniform(-0.1, 0.1, size=values.shape[1])
         ax.scatter(values[pos], pos + jitter, s=8, linewidths=0.6,
                    edgecolors=mpl.colors.to_rgba(color, 0.8),
                    facecolors=[mpl.colors.to_rgba(color, 0.8) if keep else "none" for keep in retained[pos]], zorder=3)
-    ax.set_yticks(positions, [gene + aliases.get(gene, "") for gene in predictions.index], fontstyle="italic")
+    ax.set_yticks(positions, [rf"$\mathit{{{gene}}}$" + aliases.get(gene, "") for gene in predictions.index])
     for label, color in zip(ax.get_yticklabels(), colors):
         label.set_color(color)
     ax.set_ylim(len(values) - 0.7, -0.3)

@@ -17,6 +17,7 @@ from analysis.analysis_utils import (
     load_holdout_predictions_proteus_full,
     load_palette,
     load_subtypes,
+    load_truth,
     mdn_activity_odds_ratio_wide,
     PROJECT_ROOT,
     STANDARD_GENE_SETS,
@@ -44,6 +45,7 @@ from analysis.common import (
     write_run_manifest,
 )
 from analysis.cohorts import load_wgs_depth
+from analysis.crpc_ra import include_reserved_crpc_ra
 from analysis.differential_expression import load_shortlist_sets, run_uw_de
 from analysis.pam50 import run_pam50_analysis
 from analysis.pluvicto import (
@@ -177,7 +179,7 @@ def _run_discovery_cohort(
 
         # --- CRPC-Pluvicto: baseline-only split analyses ---
         if is_pluvicto_discovery_cohort(cohort):
-            targets = ["FOLH1", "KLK3", "CD276", "TACSTD2", "DLL3", "CEACAM5"]
+            targets = ["FOLH1", "KLK3", "KLK2", "STEAP1", "CD276", "TACSTD2", "DLL3", "CEACAM5", "SEZ6"]
             aor = mdn_activity_odds_ratio_wide(*[
                 analysis_data[key].loc[targets, pred.columns]
                 for key in ("p0_wide", "pi_gamma_wide", "pi_normal_wide")
@@ -281,7 +283,10 @@ def _nepc_cohort_predictions(cohort: str, minimum_tfx: float) -> pd.DataFrame:
         keep = [s for s in pred_wide.columns if cohort_map.get(str(s)) == "CRPC-RA"]
         if not keep:
             raise ValueError("No CRPC-RA samples present in the canonical CV OOF bundle")
-        return pred_wide[keep]
+        combined, _ = include_reserved_crpc_ra(
+            {"pred_wide": pred_wide[keep]}, load_truth(cohort).columns, minimum_tfx,
+        )
+        return combined["pred_wide"]
     raise ValueError(f"Unsupported NEPC ROC cohort: {cohort}")
 
 
@@ -307,9 +312,6 @@ def _run_nepc_detection_roc(out_dir: str, args: argparse.Namespace) -> None:
     pdf_paths = {
         truth_set: os.path.join(roc_dir, f"nepc_detection_roc{truth_stem}") for truth_set, truth_stem in (("all", ""), ("pure", "_pure"))
     }
-    if not args.overwrite and all(os.path.exists(f"{p}.pdf") for p in pdf_paths.values()):
-        return
-
     print("\n  ── NEPC-detection ROC (NE.10) ──")
     truth_set_titles = {"all": "all subtypes", "pure": "pure ARPC vs NEPC"}
     curves: Dict[str, Dict[str, Tuple]] = {key: {} for key in pdf_paths}

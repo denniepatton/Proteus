@@ -68,6 +68,7 @@ __all__ = [
     'CRPC_RA_PERMUTATION_RESAMPLES',
     'CRPC_RA_SHORTLIST_DISPLAY',
     'compute_crpc_ra_shortlist_score_bundle',
+    'include_reserved_crpc_ra',
     'crosscohort_score_scatter',
     'program_score_scatters',
     'paired_change_tables',
@@ -440,6 +441,38 @@ def _load_crpc_ra_overlap_prediction_supplement(
     if supplement_subtypes is not None:
         supplement_subtypes = supplement_subtypes.reindex(analysis_data["pred_wide"].columns)
     return analysis_data, supplement_subtypes
+
+
+def include_reserved_crpc_ra(
+    development: Dict[str, pd.DataFrame],
+    truth_columns: pd.Index,
+    minimum_tfx: float,
+) -> Tuple[Dict[str, pd.DataFrame], pd.Index]:
+    """Keep development predictions out of fold; only reserved patients use frozen weights."""
+    key = load_crpc_ra_pluvicto_key()
+    reserved = pd.Index("CRPC-RA_" + key["TAN_ID"])
+    overlap = development["pred_wide"].columns.intersection(reserved)
+    if len(overlap):
+        raise ValueError(f"Reserved CRPC-RA patients in development predictions: {overlap.tolist()}")
+    path = PROJECT_ROOT / _CRPC_RA_FULL_HOLDOUT_PREDICTIONS
+    if not path.exists():
+        warn_missing_input("Reserved CRPC-RA validation predictions", path)
+        return development, pd.Index([])
+    frozen, _ = _load_crpc_ra_overlap_prediction_supplement(
+        reserved.intersection(truth_columns), overlap_rows=key, minimum_tfx=minimum_tfx,
+        prefix_map=build_prefix_map(truth_columns, "CRPC-RA"),
+    )
+    if frozen is None:
+        print("    [skip] No eligible reserved CRPC-RA patients with matched RNA and frozen predictions")
+        return development, pd.Index([])
+    held_out = frozen["pred_wide"].columns
+    combined = {}
+    for name, table in development.items():
+        if table is None or frozen.get(name) is None:
+            raise ValueError(f"Missing {name} for CRPC-RA validation")
+        combined[name] = pd.concat([table, frozen[name].loc[:, held_out]], axis=1, verify_integrity=True)
+    print(f"    CRPC-RA: added {len(held_out)} reserved patients with matched RNA")
+    return combined, held_out
 
 
 def crosscohort_score_scatter(
